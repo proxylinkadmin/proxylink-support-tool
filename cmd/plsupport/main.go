@@ -581,7 +581,8 @@ func runFlow(s *appState) {
 	addVncFirewallRule(s, reg.AllowedIPs, vncPort)
 
 	setStatus("Notifying your technician...", "")
-	if err := apiReady(s.server, s.code, vncPort); err != nil {
+	// Reported once, here, with the rest of what the technician needs to connect (#242).
+	if err := apiReady(s.server, s.code, vncPort, detectMonitors()); err != nil {
 		fail("could not notify technician")
 		return
 	}
@@ -1454,12 +1455,72 @@ func apiRegister(server, code, pubKey string) (*registerResponse, error) {
 	return &r, nil
 }
 
-func apiReady(server, code string, vncPort int) error {
+// A monitor as the viewer needs it: position and size in VIRTUAL-DESKTOP coordinates,
+// the same shape the Windows deploy script reports for a permanently deployed PC.
+type monitorRect struct {
+	X int32 `json:"x"`
+	Y int32 `json:"y"`
+	W int32 `json:"w"`
+	H int32 `json:"h"`
+}
+
+type winRect struct{ Left, Top, Right, Bottom int32 }
+
+var (
+	user32dll           = windows.NewLazySystemDLL("user32.dll")
+	procEnumDisplayMons = user32dll.NewProc("EnumDisplayMonitors")
+)
+
+// detectMonitors enumerates the customer's screens (workspace #242).
+//
+// Without this the technician's viewer received no layout at all, so on a multi-monitor PC
+// it drew the whole virtual desktop - every screen side by side - squashed into the window:
+// wrong aspect ratio, unreadable, and no way to pick a screen. A PC deployed the permanent
+// way has reported this since 2026-05; a support session never did.
+//
+// The rectangle handed to the callback is already the monitor's virtual-desktop rect, so
+// GetMonitorInfo is not needed. This process is DPI-aware (see the manifest), which is what
+// makes these PHYSICAL pixels - the same coordinate space UltraVNC serves its framebuffer
+// in, and therefore the space the viewer's crop maths needs.
+//
+// Best-effort by design: any failure returns nil and the session proceeds exactly as every
+// build before this one did. A support session must never fail over a cosmetic nicety while
+// the customer is sitting there waiting.
+func detectMonitors() []monitorRect {
+	var mons []monitorRect
+
+	// syscall.NewCallback cannot be released, so this must not be called in a loop. It runs
+	// once per session, immediately before ready().
+	cb := syscall.NewCallback(func(hMonitor, hdc uintptr, lprc *winRect, lparam uintptr) uintptr {
+		if lprc != nil {
+			w, h := lprc.Right-lprc.Left, lprc.Bottom-lprc.Top
+			if w > 0 && h > 0 && len(mons) < 16 {
+				mons = append(mons, monitorRect{X: lprc.Left, Y: lprc.Top, W: w, H: h})
+			}
+		}
+		return 1 // keep enumerating
+	})
+
+	if r, _, _ := procEnumDisplayMons.Call(0, 0, cb, 0); r == 0 {
+		return nil
+	}
+	return mons
+}
+
+func apiReady(server, code string, vncPort int, monitors []monitorRect) error {
 	// The server defaults to 5900 when we send nothing, so an older build is unaffected; it
-	// only needs telling when our port is not the one it would assume.
-	body := []byte("{}")
+	// only needs telling when our port is not the one it would assume. Monitors are optional
+	// in exactly the same way: omitted, the viewer behaves as it always has.
+	payload := map[string]any{}
 	if vncPort > 0 {
-		body = []byte(fmt.Sprintf(`{"vnc_port":%d}`, vncPort))
+		payload["vnc_port"] = vncPort
+	}
+	if len(monitors) > 0 {
+		payload["monitor_layouts"] = monitors
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte("{}")
 	}
 	resp, err := apiClient.Post(fmt.Sprintf("%s/api/support/%s/ready", server, url.PathEscape(code)), "application/json", bytes.NewReader(body))
 	if err != nil {
