@@ -568,7 +568,12 @@ func runFlow(s *appState) {
 	time.Sleep(2 * time.Second)
 
 	setStatus("Preparing screen sharing...", "")
-	vncPort, err := setupUltraVnc(reg.VncPasswordIni, s)
+	// Detected ONCE, here, because it is needed twice: the ini below must know whether to
+	// enable multi-monitor capture, and ready() reports the layout to the technician.
+	// detectMonitors uses syscall.NewCallback, which cannot be freed, so calling it twice
+	// per session would leak a callback for no reason.
+	monitors := detectMonitors()
+	vncPort, err := setupUltraVnc(reg.VncPasswordIni, s, len(monitors) > 1)
 	if err != nil {
 		fail("screen sharing setup failed: " + err.Error())
 		return
@@ -582,7 +587,7 @@ func runFlow(s *appState) {
 
 	setStatus("Notifying your technician...", "")
 	// Reported once, here, with the rest of what the technician needs to connect (#242).
-	if err := apiReady(s.server, s.code, vncPort, detectMonitors()); err != nil {
+	if err := apiReady(s.server, s.code, vncPort, monitors); err != nil {
 		fail("could not notify technician")
 		return
 	}
@@ -718,7 +723,30 @@ func iniPaths(dir string) []string {
 	}
 }
 
-func setupUltraVnc(passwdIni string, s *appState) (int, error) {
+// multiMonitorIni returns the [admin] keys that make UltraVNC serve the WHOLE virtual
+// desktop rather than the primary display alone (#242).
+//
+// TAKEN FROM A MACHINE WHERE IT WORKS, not from documentation and not from reasoning
+// about what the names ought to mean. Filippos fixed his own two-screen PC by hand in
+// UltraVNC's Misc settings - unchecking primary, checking secondary - and the agent then
+// read back the resulting ini:  [admin] primary=0  secondary=1.  Two earlier attempts of
+// mine (PrimaryDisplayOnly=0, MonitorId=0) were already present on that machine and had
+// changed nothing: guacd still received a framebuffer the size of one screen, so the
+// viewer's monitor 2 was black while the pointer tracked over it correctly - the
+// coordinates were never wrong, the picture was simply never sent.
+//
+// ONLY ON A MACHINE THAT HAS MORE THAN ONE SCREEN. 151 of the 159 VNC endpoints on the
+// fleet are single-screen; writing secondary=1 where there is no second monitor risks
+// aiming capture at a display that does not exist - a black screen for 151 people to fix a
+// black screen for 8. A one-screen PC gets exactly the ini it got before this change.
+func multiMonitorIni(multiMonitor bool) string {
+	if !multiMonitor {
+		return ""
+	}
+	return "primary=0\r\nsecondary=1\r\n"
+}
+
+func setupUltraVnc(passwdIni string, s *appState, multiMonitor bool) (int, error) {
 	// Before the first byte changes, not after this function returns successfully.
 	// Everything below modifies the machine; an error return with the flag unset told
 	// cleanup there was nothing to undo, and the state file was then deleted, making the
@@ -804,11 +832,21 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 		// port above) and it is a second way to collide with an existing VNC server.
 		"HTTPConnect=0\r\n" +
 		"AutoPortSelect=0\r\n" +
+		// THESE TWO ARE INERT, and they are kept only for parity with the deploy script.
+		//
+		// I added them believing PrimaryDisplayOnly=0 was what made UltraVNC serve both
+		// screens. It is not. Measured on Filippos's own two-screen PC, 2026-10-02: a freshly
+		// deployed machine had BOTH of these in its ini and guacd still received a 2560x1440
+		// framebuffer - the primary display alone. The keys that actually do it live in
+		// [admin] and are added below.
+		"MonitorId=0\r\n" +
+		"PrimaryDisplayOnly=0\r\n" +
 		"UseVncAuthentication=1\r\n" +
 		"AuthRequired=1\r\n" +
 		"MSLogon=0\r\n" +
 		"FileTransferEnabled=1\r\n" +
 		"\r\n[admin]\r\n" +
+		multiMonitorIni(multiMonitor) +
 		"SASSHook=1\r\n" +
 		"QuerySetting=0\r\n" +
 		"QueryAccept=1\r\n" +
