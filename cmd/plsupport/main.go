@@ -58,14 +58,18 @@ const (
 	defaultServer      = "https://app.proxylink.dev"
 	wireguardPath      = `C:\Program Files\WireGuard\wireguard.exe`
 	wireguardInstaller = "https://download.wireguard.com/windows-client/wireguard-installer.exe"
-	ultravncInstaller  = "https://app.proxylink.dev/assets/ultravnc-setup.exe"
+	// A VERSIONED name, on purpose. Up to v9 this was the unversioned ultravnc-setup.exe; on
+	// 2026-10-10 the server replaced that file with 1.8.3.0 for its own deploy scripts, the hash
+	// below stopped matching, and every session on a PC without UltraVNC failed at this step for
+	// a month. A versioned URL can only ever serve the bytes this build was pinned against.
+	ultravncInstaller = "https://app.proxylink.dev/assets/ultravnc-setup-1.8.3.0.exe"
 
-	// PINNED. This is the SHA-256 of public/assets/ultravnc-setup.exe on app.proxylink.dev.
+	// PINNED. This is the SHA-256 of public/assets/ultravnc-setup-1.8.3.0.exe on app.proxylink.dev.
 	// The tool runs this installer as Administrator, so it verifies the bytes before executing
 	// them rather than trusting whatever the URL happens to serve. If that asset is ever
 	// replaced, this constant must be updated and the tool rebuilt and re-signed, or every
 	// session on a PC without UltraVNC will stop at "screen sharing setup failed".
-	ultravncInstallerSHA256 = "434853e116eeb132cfdf47fdf6ba489d30c67a38147aff6b9bd0ec2f4d0f1919"
+	ultravncInstallerSHA256 = "e9c22419ef3128a707b0d004a2c58e25459528c5c12d104dea56e5e662bd131e"
 
 	tunnelName       = "plsupport"
 	defaultUvncSvc   = "uvnc_service"
@@ -110,8 +114,15 @@ var wgLeftovers = []string{
 	filepath.Join(os.Getenv("ProgramData"), "WireGuard", tunnelName+".conf"),
 }
 
-// UltraVNC install locations to probe (uvnc-bvba installer).
+// UltraVNC install locations to probe.
+//
+// TWO VENDOR FOLDERS. 1.8.3.0 installs to "uvnc\UltraVNC"; everything up to 1.6.4.0 used
+// "uvnc bvba\UltraVNC". A build that knows only one of them takes a PC that already runs the
+// other for a PC with no UltraVNC at all, installs a second copy over the customer's own, and
+// removes it at the end of the session. The first entry is where the installer we ship puts it.
 var uvncDirs = []string{
+	`C:\Program Files\uvnc\UltraVNC`,
+	`C:\Program Files (x86)\uvnc\UltraVNC`,
 	`C:\Program Files\uvnc bvba\UltraVNC`,
 	`C:\Program Files (x86)\uvnc bvba\UltraVNC`,
 }
@@ -1269,7 +1280,7 @@ func readState() (ps persistedState, found, legacy bool) {
 	return persistedState{}, false, false
 }
 
-// boundedUvncDir refuses any install folder that is not one of the two we ever install
+// boundedUvncDir refuses any install folder that is not one of the known ones we install
 // into. The recorded path ends up in a recursive force-delete, so it must never be
 // something a state file can choose freely.
 func boundedUvncDir(dir string) string {
