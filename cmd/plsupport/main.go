@@ -576,7 +576,7 @@ func runFlow(s *appState) {
 	// One value feeds all three places the port lives: the ini above, the firewall rule
 	// here, and the server at /ready below. They were three literals before, 220 lines apart.
 	// Moving one and forgetting another drops the connection at the firewall, which surfaces
-	// as a timeout and reads as "ask them to open the tool again" - confidently wrong, and
+	// as a timeout and reads as "ask them to open the tool again": confidently wrong, and
 	// pointing away from the real cause.
 	addVncFirewallRule(s, reg.AllowedIPs, vncPort)
 
@@ -768,7 +768,7 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 		return 0, fmt.Errorf("session ended during setup")
 	}
 
-	// Stop OUR UltraVNC (only ours - see stopUvnc) before rewriting its config.
+	// Stop OUR UltraVNC (only ours, see stopUvnc) before rewriting its config.
 	//
 	// The comment here used to read "Stop anything holding port 5900", which stopUvnc has
 	// never done and must never do. That gap between comment and code is exactly why a
@@ -783,7 +783,7 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 	s.mu.Unlock()
 	writeState(s)
 	// Name BOTH ports, with distinct roles. The first version of this line read "using the
-	// usual port; using 5901 instead" - two "using" clauses around a single number, which the
+	// usual port; using 5901 instead": two "using" clauses around a single number, which the
 	// first person to see it in the wild read as "5901 was occupied". A status line that has
 	// to be decoded is worse than no status line.
 	if defaultBusy {
@@ -799,8 +799,8 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 		"passwd2=" + passwdIni + "\r\n" +
 		fmt.Sprintf("PortNumber=%d\r\n", vncPort) +
 		fmt.Sprintf("HTTPPortNumber=%d\r\n", httpPort) +
-		// The Java web viewer is dead weight in our flow - guacd speaks RFB straight to the
-		// port above - and it is a second way to collide with an existing VNC server.
+		// The Java web viewer is dead weight in our flow (guacd speaks RFB straight to the
+		// port above) and it is a second way to collide with an existing VNC server.
 		"HTTPConnect=0\r\n" +
 		"AutoPortSelect=0\r\n" +
 		"UseVncAuthentication=1\r\n" +
@@ -865,7 +865,7 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 	for i := 0; i < 10; i++ {
 		out, _ := runHidden(`C:\Windows\System32\sc.exe`, "query", service)
 		if strings.Contains(out, "RUNNING") {
-			break // reaching RUNNING is encouraging, not proof - verified below
+			break // reaching RUNNING is encouraging, not proof: verified below
 		}
 		time.Sleep(1 * time.Second)
 	}
@@ -898,7 +898,7 @@ func init() {
 //
 // This is the authoritative answer to "is that port in use", and the reason it exists: a bind
 // test is NOT that answer on Windows. A process holding 0.0.0.0:N leaves 127.0.0.1:N bindable,
-// so a bind probe calls an occupied port free - which is how a machine running TightVNC on
+// so a bind probe calls an occupied port free, which is how a machine running TightVNC on
 // 5900 got winvnc pointed at 5900 (2026-09-23). Returns nil when we cannot ask, and nil means
 // "no information", never "nothing is listening": the caller falls back to the other probes.
 func windowsListeningPorts() map[int]bool {

@@ -34,7 +34,7 @@
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
     </application>
   </compatibility>
-  <!-- Common Controls 6.0 - themes the walk (Win32) widgets so the window looks modern -->
+  <!-- Common Controls 6.0: themes the walk (Win32) widgets so the window looks modern -->
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

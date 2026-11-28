@@ -1,12 +1,12 @@
 #!/bin/bash
-# Secret guard for the ProxyLink Support Tool - THIS REPO IS PUBLIC.
+# Secret guard for the ProxyLink Support Tool. THIS REPO IS PUBLIC.
 #
 # A credential committed here is on the open internet the moment it is pushed. There is
 # no private window in which to notice and no way to un-publish it: it is in the object
 # history, in every clone, and in GitHub's forks/events API within seconds.
 #
 # Our main application repo has carried this guard for a while. This repo did not, which
-# is backwards - it is the one that gets pushed casually because "it is only the client",
+# is backwards: it is the one that gets pushed casually because "it is only the client",
 # and it is the one where a slip is irreversible.
 #
 # This catches ONE class of accident: a recognisable credential shape in staged content.
@@ -26,7 +26,7 @@ for f in $staged_files; do
     .env.example) : ;;
     .env|.env.*)
       echo >&2 ""
-      echo >&2 "  BLOCKED: refusing to commit '$f' - env files hold live secrets."
+      echo >&2 "  BLOCKED: refusing to commit '$f': env files hold live secrets."
       echo >&2 "  This repo is PUBLIC. Do not force an env file into its history."
       echo >&2 ""
       exit 1 ;;
@@ -62,7 +62,7 @@ if echo "$added" | grep -Eq "$secret_re"; then
   echo >&2 "  Matched near:"
   echo "$added" | grep -Eo "$secret_re" | sed -E 's/(.{10}).*/  \1…[redacted]/' | sort -u | head >&2
   echo >&2 ""
-  echo >&2 "  THIS REPO IS PUBLIC - a push makes this permanent and unrecallable."
+  echo >&2 "  THIS REPO IS PUBLIC: a push makes this permanent and unrecallable."
   echo >&2 "  Remove it. If it has already been pushed anywhere, rotate it first."
   echo >&2 ""
   exit 1

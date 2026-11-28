@@ -23,13 +23,13 @@ var platformListeners func() map[int]bool
 // "is anything serving here?": a process holding 0.0.0.0:N without SO_EXCLUSIVEADDRUSE leaves
 // the more specific 127.0.0.1:N bindable, so the bind succeeds and the port looks free. That
 // is exactly how we handed 5900 to winvnc on a machine where TightVNC was already serving it
-// (2026-09-23) - the probe was confident and wrong. So:
+// (2026-09-23): the probe was confident and wrong. So:
 //
 //  1. does the OS list a listener on it?   (authoritative, Windows only)
 //  2. does anything ANSWER a connection?   (catches a server we cannot see in the table)
 //  3. can we actually bind it?             (catches a reservation with nothing serving yet)
 //
-// Still a point-in-time answer, not a reservation - something can take the port between here
+// Still a point-in-time answer, not a reservation: something can take the port between here
 // and winvnc starting. That is why the caller VERIFIES afterwards (vncPortIsOurs) instead of
 // trusting this. Judge it by what it produced, not by what it said.
 func portFree(port int) bool {
@@ -55,8 +55,8 @@ func portFreeWith(port int, listening map[int]bool) bool {
 // pickVncPorts chooses a free (VNC, HTTP) pair.
 //
 // 5900 is the default and stays the first choice, so nothing changes on the overwhelming
-// majority of machines. When another VNC server already holds it - TightVNC, RealVNC, or an
-// MSP's own UltraVNC - we step AROUND it rather than taking the port: the project rules is explicit
+// majority of machines. When another VNC server already holds it (TightVNC, RealVNC, or an
+// MSP's own UltraVNC) we step AROUND it rather than taking the port: our rule is explicit
 // that a service predating us is the customer's, and TightVNC in particular we have never
 // deployed and never touch.
 //
@@ -65,10 +65,10 @@ func portFreeWith(port int, listening map[int]bool) bool {
 // its HTTP port is a needless way to lose the session.
 // defaultBusy reports whether 5900 itself was unavailable, and exists so the message shown to
 // the customer can only say "5900 is in use" when we actually looked. A remembered port is
-// tried FIRST, so we can land on 5903 without ever testing 5900 - asserting a cause we never
+// tried FIRST, so we can land on 5903 without ever testing 5900, asserting a cause we never
 // observed is how a status line ends up lying to the person reading it.
 func pickVncPorts(preferred int) (vncPort, httpPort int, defaultBusy bool) {
-	// One snapshot of the listener table for the whole scan - 20 PowerShell round trips while
+	// One snapshot of the listener table for the whole scan: 20 PowerShell round trips while
 	// the user watches a "Preparing screen sharing" spinner is not worth the precision.
 	var listening map[int]bool
 	if platformListeners != nil {

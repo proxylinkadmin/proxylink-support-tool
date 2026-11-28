@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the ProxyLink Support Tool for Windows (amd64).
 #
-# GUI app (lxn/walk) - no CGO needed for the Go build; mingw windres only compiles the
+# GUI app (lxn/walk): no CGO needed for the Go build; mingw windres only compiles the
 # resource (icon + UAC manifest + Common Controls). Produces dist/ProxyLinkSupport.exe.
 #
 # Requires: Go 1.22+ and x86_64-w64-mingw32-windres

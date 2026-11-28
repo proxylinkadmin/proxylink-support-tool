@@ -78,7 +78,7 @@ func TestAllowedServerRejectsEverythingButOurHosts(t *testing.T) {
 //
 // 2026-09-23: a customer's PC already ran TightVNC on 5900, so our UltraVNC never got the
 // port. guacd connected to THEIR server, was refused, and the technician saw a blank screen.
-// We do not take the port from them - the project rules is explicit that a service predating us is
+// We do not take the port from them: our rule is explicit that a service predating us is
 // the customer's - so we step around it instead.
 
 func TestPickVncPortsPrefers5900WhenFree(t *testing.T) {
@@ -121,7 +121,7 @@ func TestPickVncPortsReusesThePortWeAlreadyToldTheServer(t *testing.T) {
 
 // The bug this file exists for: on 2026-09-23 a machine running TightVNC on 5900 got winvnc
 // pointed at 5900 anyway. portFree was a BIND test, and on Windows a process holding
-// 0.0.0.0:5900 leaves 127.0.0.1:5900 bindable - so the probe said "free" about a port that was
+// 0.0.0.0:5900 leaves 127.0.0.1:5900 bindable, so the probe said "free" about a port that was
 // actively serving. The fix is to ask the OS what is listening. This test is that question:
 // the port is bindable here (nothing in this process holds it) and must still be refused.
 func TestPickVncPortsRefusesAPortTheOsSaysIsListening(t *testing.T) {
@@ -145,7 +145,7 @@ func TestPickVncPortsStepsPastAnOccupiedHttpPortToo(t *testing.T) {
 }
 
 // A machine we cannot interrogate must not be treated as an empty machine. When the listener
-// query fails it returns nil, and nil means "no information" - the remaining probes decide.
+// query fails it returns nil, and nil means "no information": the remaining probes decide.
 func TestPickVncPortsStillWorksWhenTheOsCannotBeAsked(t *testing.T) {
 	defer stubListeners(t, nil)()
 
@@ -176,7 +176,7 @@ func stubListeners(t *testing.T, ports map[int]bool) func() {
 }
 
 // The status line may only blame 5900 when 5900 was actually tested and found busy. A
-// remembered port is tried first, so we can land on 5903 with 5900 perfectly free - and
+// remembered port is tried first, so we can land on 5903 with 5900 perfectly free, and
 // telling the customer "port 5900 is already in use" would then be a cause we never observed.
 func TestPickVncPortsDoesNotBlame5900WhenItWasNeverBusy(t *testing.T) {
 	defer stubListeners(t, map[int]bool{})()

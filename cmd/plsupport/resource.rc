@@ -1,4 +1,4 @@
-// Windows resource file - embeds the UAC manifest
+// Windows resource file: embeds the UAC manifest
 #include "winuser.h"
 
 // Icon
