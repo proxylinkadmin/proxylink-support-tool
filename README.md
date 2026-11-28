@@ -77,9 +77,12 @@ connected.
 - UltraVNC is configured to refuse loopback connections, and its configuration file is written
   with inheritance stripped and access limited to Administrators and SYSTEM, so another user
   signed in to the same machine cannot read the session password out of it.
-- Anything downloaded and then executed with administrator rights is verified first: our
-  UltraVNC installer against a SHA-256 pinned in this source, WireGuard's against its
-  Authenticode signature.
+- Anything downloaded and then executed with administrator rights is verified first: the
+  UltraVNC and WireGuard installers against SHA-256 values pinned in this source, and
+  WireGuard's signer as a second check.
+- The server's answer is checked before anything on the PC changes. The tunnel's peer,
+  endpoint and route, and the address the firewall rule admits, are compiled into the build;
+  the answer can pick among them and cannot supply its own. The tunnel sets no DNS server.
 - Downloads and the WireGuard private key are written to a working directory this tool owns and
   locks to Administrators and SYSTEM, rather than to a shared temporary folder.
 - The `-server=` flag accepts only ProxyLink's own hosts over HTTPS; anything else is ignored

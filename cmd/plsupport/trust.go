@@ -5,7 +5,7 @@
 // the checks standing between a server that lies and a signed binary that would believe it,
 // so they are pure functions that `go test` can reach on any machine. See trust_test.go.
 //
-// THE RULE: the server's answer may CHOOSE among values compiled in here; it never SUPPLIES
+// The rule: the server's answer may choose among values compiled in here; it never supplies
 // one. Up to v9 the tunnel's peer, endpoint, routes and DNS, and the firewall rule's remote
 // address, were all written to the customer's PC exactly as the answer spelled them. A
 // server that lied (or anything that could answer in its place) could route the PC's traffic
@@ -52,9 +52,9 @@ type trustManifest struct {
 // it has nowhere durable to remember "the newest list I have seen"; a list it fetched could
 // be an old one replayed, and the server it would fetch it from is the party being checked.
 //
-// ⚠️ The WireGuard public key is pinned on purpose. Rotating that key on the server stops
+// The WireGuard public key and the endpoint are pinned on purpose. Changing either on the server stops
 // every copy of this build from connecting (they fail closed with "unexpected tunnel
-// settings"), so a rotation needs a new build first. Restoring the server from backup keeps
+// settings"), so a change needs a new build first. Restoring the server from backup keeps
 // the key, and the endpoint is a hostname, so moving to another address needs nothing here.
 var manifest = trustManifest{
 	Serial:   1,
@@ -66,7 +66,7 @@ var manifest = trustManifest{
 		ServerIP:  "10.100.0.1",
 		Range:     "10.100.0.0/16",
 	}},
-	// A VERSIONED name and a pinned hash, like UltraVNC below. Up to v9 this was WireGuard's
+	// A versioned name and a pinned hash, like UltraVNC below. Up to v9 this was WireGuard's
 	// bootstrapper, which fetches whatever MSI is newest, so there was nothing to pin and a
 	// valid signature from anybody at all was accepted.
 	WireGuardMSI: installer{
@@ -74,7 +74,7 @@ var manifest = trustManifest{
 		SHA256: "3721a8f12b0b8ed4d9a3120b0438ebc034ea36057d8256a88e57a773e6f46ff8",
 		Signer: "O=WireGuard LLC",
 	},
-	// A VERSIONED name, on purpose. Up to v9 this was the unversioned ultravnc-setup.exe; on
+	// A versioned name, on purpose. Up to v9 this was the unversioned ultravnc-setup.exe; on
 	// 2026-10-10 the server replaced that file with 1.8.3.0 for its own deploy scripts, the
 	// hash stopped matching, and every session on a PC without UltraVNC failed at this step
 	// for a month. If the asset is ever replaced, this entry must be updated and the tool
@@ -111,7 +111,7 @@ type whoResponse struct {
 
 // errUnexpected is the only thing the customer is told. Which field was wrong is of no use
 // to them and of some use to whoever sent it.
-var errUnexpected = fmt.Errorf("the server sent unexpected tunnel settings; nothing was changed on this PC")
+var errUnexpected = fmt.Errorf("the server sent unexpected tunnel settings, so no tunnel was set up. Ask your technician for a new code")
 
 // validateRegister checks every field of the answer and returns the compiled-in server it
 // names. Nothing on the machine has been modified when this runs, and nothing is if it fails.
@@ -123,7 +123,7 @@ func validateRegister(reg *registerResponse) (*wgServer, error) {
 	var srv *wgServer
 	for i := range manifest.Servers {
 		s := &manifest.Servers[i]
-		// Both must match the SAME entry: a known key with another server's endpoint is not
+		// Both must match the same entry: a known key with another server's endpoint is not
 		// a server we know.
 		if reg.ServerPublicKey == s.PublicKey && reg.Endpoint == s.Endpoint {
 			srv = s
@@ -238,7 +238,9 @@ func cleanWhoField(v string) string {
 			continue
 		}
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Co, r) ||
-			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || r == unicode.ReplacementChar {
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || r == unicode.ReplacementChar ||
+			// letters that draw nothing: Hangul fillers and the blank Braille cell
+			r == 0x3164 || r == 0x115F || r == 0x1160 || r == 0xFFA0 || r == 0x2800 {
 			continue
 		}
 		if n >= whoFieldMax {
@@ -272,20 +274,46 @@ func cleanWho(w *whoResponse) *whoResponse {
 	return out
 }
 
-// signerOK decides whether an installer's signature is acceptable as the SECOND check, after
+// Prefixes verifySigner asks PowerShell to print, so the two values are found by name and
+// not by position: PowerShell can print a warning or a progress block of its own first.
+const (
+	sigStatusPrefix  = "PLSIG-STATUS:"
+	sigSubjectPrefix = "PLSIG-SUBJECT:"
+)
+
+// parseSignerOutput picks the status and the certificate subject out of PowerShell's output.
+func parseSignerOutput(out string) (status, subject string) {
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r", ""), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, sigStatusPrefix); ok && status == "" {
+			status = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, sigSubjectPrefix); ok && subject == "" {
+			subject = strings.TrimSpace(v)
+		}
+	}
+	return
+}
+
+// signerOK decides whether an installer's signature is acceptable as the second check, after
 // the pinned hash has already matched. status and subject are what Windows reports
 // (Get-AuthenticodeSignature).
 //
-// It does not insist on "Valid": an old or offline PC can lack the root certificates and
-// report a good signature as untrusted, and the hash has already proved these are the exact
-// bytes this build was pinned against. It refuses a file that is unsigned, whose signature
-// does not match its content, or that is signed by somebody else.
+// "Valid", or the two answers an old or offline PC gives for a good signature when it lacks
+// the root certificates; the hash has already proved these are the exact bytes this build
+// was pinned against. Anything else is refused: unsigned, a signature that does not match
+// the content, or a status this build has never heard of. A subject with a quoted value is
+// refused too, because a quoted value can hold commas and so imitate another field.
 func signerOK(status, subject, want string) bool {
 	if want == "" {
 		return true
 	}
-	switch strings.TrimSpace(status) {
-	case "", "NotSigned", "HashMismatch", "NotSupportedFileFormat", "Incompatible":
+	switch status {
+	case "Valid", "NotTrusted", "UnknownError":
+	default:
+		return false
+	}
+	if strings.ContainsAny(subject, "\"\\") {
 		return false
 	}
 	for _, part := range strings.Split(subject, ",") {
@@ -294,4 +322,21 @@ func signerOK(status, subject, want string) bool {
 		}
 	}
 	return false
+}
+
+// msiExitOK: 0 is installed, 3010 is installed and Windows wants a restart some time.
+func msiExitOK(code int) bool {
+	return code == 0 || code == 3010
+}
+
+// Machine types as Windows reports them (IMAGE_FILE_MACHINE_*).
+const (
+	machineAMD64 = 0x8664
+	machineARM64 = 0xAA64
+)
+
+// wireGuardInstallable says whether the one installer this build names fits the PC. It is
+// the x64 one, and WireGuard's installer refuses to run on an ARM PC.
+func wireGuardInstallable(nativeMachine uint16) bool {
+	return nativeMachine != machineARM64
 }

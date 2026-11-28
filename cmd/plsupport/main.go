@@ -29,6 +29,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -531,7 +532,7 @@ func runFlow(s *appState) {
 		fail(err.Error())
 		return
 	}
-	// Every field of the answer is checked HERE, before the first change to this machine.
+	// Every field of the answer is checked here, before the first change to this machine.
 	// From this line on the tunnel's peer, endpoint and route and the firewall rule's remote
 	// address come from srv, which is compiled in, and never from the answer. See trust.go.
 	srv, err := validateRegister(reg)
@@ -544,8 +545,12 @@ func runFlow(s *appState) {
 	s.mu.Unlock()
 
 	if !s.wgWasInstalled {
-		setStatus("Installing the secure tunnel (one-time, ~10 MB)...", "")
+		setStatus("Installing the secure tunnel (one-time, about 3 MB)...", "")
 		if err := downloadAndInstallWireGuard(); err != nil {
+			if err == errArmNeedsWireGuard {
+				fail(err.Error())
+				return
+			}
 			fail("tunnel install failed")
 			return
 		}
@@ -1365,6 +1370,8 @@ func forceCleanup(server, code string) {
 	removeTunnel()
 }
 
+var errArmNeedsWireGuard = fmt.Errorf("this PC has an ARM processor. Install WireGuard from wireguard.com first, then open this tool again")
+
 // ── WireGuard ─────────────────────────────────────────────────────────────────────
 
 func generateWireGuardKeypair() (privB64, pubB64 string, err error) {
@@ -1385,6 +1392,13 @@ func generateWireGuardKeypair() (privB64, pubB64 string, err error) {
 // pin, so any file with a valid signature from anybody was run as Administrator. Now the
 // bytes must match the hash compiled into this binary, and the signer is checked as well.
 func downloadAndInstallWireGuard() error {
+	// An ARM PC: the installer this build names is the x64 one and would refuse. Say so
+	// before downloading anything. A PC that already has WireGuard never reaches this.
+	var process, native uint16
+	if err := windows.IsWow64Process2(windows.CurrentProcess(), &process, &native); err == nil &&
+		!wireGuardInstallable(native) {
+		return errArmNeedsWireGuard
+	}
 	tmp := filepath.Join(workDir, "wireguard.msi")
 	defer os.Remove(tmp)
 	if err := download(manifest.WireGuardMSI.URL, tmp); err != nil {
@@ -1400,7 +1414,10 @@ func downloadAndInstallWireGuard() error {
 	// on the customer's desktop.
 	if _, err := runHiddenFor(5*time.Minute, `C:\Windows\System32\msiexec.exe`,
 		"/i", tmp, "/qn", "/norestart", "DO_NOT_LAUNCH=1"); err != nil {
-		return err
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || !msiExitOK(exit.ExitCode()) {
+			return err
+		}
 	}
 	for i := 0; i < 30; i++ {
 		if fileExists(wireguardPath) {
@@ -1413,13 +1430,17 @@ func downloadAndInstallWireGuard() error {
 
 // ── API ────────────────────────────────────────────────────────────────────────
 
+// Go's own text for a failed request holds the address, which holds the session code, and on
+// a certificate failure the names in whatever certificate answered. The customer gets this.
+var errNoServer = fmt.Errorf("could not reach ProxyLink. Check the internet connection and try again")
+
 // apiWho asks the server who created this session, BEFORE anything on this machine is
 // touched. The answer comes from ProxyLink's own records, a caller cannot supply it,
 // which is the one thing a scammer running our script cannot forge.
 func apiWho(server, code string) (*whoResponse, error) {
 	resp, err := apiClient.Get(fmt.Sprintf("%s/api/support/%s/who", server, url.PathEscape(code)))
 	if err != nil {
-		return nil, err
+		return nil, errNoServer
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -1442,7 +1463,7 @@ func apiRegister(server, code, pubKey string) (*registerResponse, error) {
 	body, _ := json.Marshal(map[string]string{"public_key": pubKey})
 	resp, err := apiClient.Post(fmt.Sprintf("%s/api/support/%s/register", server, url.PathEscape(code)), "application/json", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, errNoServer
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -1668,16 +1689,9 @@ func verifySigner(path, want string) error {
 		return nil
 	}
 	out, err := runPowerShell(fmt.Sprintf(
-		`$s = Get-AuthenticodeSignature -LiteralPath '%s'; [string]$s.Status; if ($s.SignerCertificate) { $s.SignerCertificate.Subject }`,
-		psEscape(path)))
-	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r", ""), "\n")
-	status, subject := "", ""
-	if len(lines) > 0 {
-		status = lines[0]
-	}
-	if len(lines) > 1 {
-		subject = lines[1]
-	}
+		`$s = Get-AuthenticodeSignature -LiteralPath '%s'; '%s' + [string]$s.Status; if ($s.SignerCertificate) { '%s' + $s.SignerCertificate.Subject }`,
+		psEscape(path), sigStatusPrefix, sigSubjectPrefix))
+	status, subject := parseSignerOutput(out)
 	if err != nil || !signerOK(status, subject, want) {
 		return fmt.Errorf("installer signature could not be verified")
 	}

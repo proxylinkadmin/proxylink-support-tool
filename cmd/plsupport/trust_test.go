@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -119,6 +120,9 @@ func TestTheTunnelConfigIsBuiltFromThisBuildNotFromTheAnswer(t *testing.T) {
 }
 
 // The compiled-in list itself: a typo here is a build that connects nowhere, or worse.
+// "-0.6.1.msi", "-1.8.3.0.exe". Not merely a digit: "amd64" has digits too.
+var versionedName = regexp.MustCompile(`-\d+(\.\d+)+\.(msi|exe)$`)
+
 func TestTheManifestIsWellFormed(t *testing.T) {
 	if len(manifest.Servers) == 0 || len(manifest.APIHosts) == 0 {
 		t.Fatal("empty manifest")
@@ -149,7 +153,7 @@ func TestTheManifestIsWellFormed(t *testing.T) {
 		}
 		// A versioned file name: an unversioned one was replaced on the server once and
 		// every session failed for a month.
-		if !strings.ContainsAny(in.URL[strings.LastIndex(in.URL, "/"):], "0123456789") {
+		if !versionedName.MatchString(in.URL) {
 			t.Errorf("%s: unversioned file name", in.URL)
 		}
 	}
@@ -166,6 +170,7 @@ func TestNamesInTheConsentDialogAreOneCleanLine(t *testing.T) {
 		{"gnp.exe\u202Etxt", "gnp.exetxt"},                               // right-to-left override
 		{"Mar\u200Bia\u2028X", "Maria X"},                                // zero-width space; a line separator is a space
 		{string(rune(0xFEFF)) + "Maria" + string(rune(0xFFFD)), "Maria"}, // byte order mark, replacement character
+		{"\u3164\u115F\u1160\u2800", ""},                                 // letters that draw nothing
 		{"", ""},
 		{"\r\n \t", ""},
 	}
@@ -193,17 +198,11 @@ func TestANameThatCleansToNothingReadsAsYourITProvider(t *testing.T) {
 
 func TestTheInstallerSignerIsTheSecondCheck(t *testing.T) {
 	const want = "O=WireGuard LLC"
+	// The subject of the certificate on wireguard-amd64-0.6.1.msi.
 	const subject = "CN=WireGuard LLC, O=WireGuard LLC, L=Boulder, S=Colorado, C=US"
-	accept := []struct{ status, subject string }{
-		{"Valid", subject},
-		{"Valid\r", subject},
-		// An old or offline PC without the root certificates: the hash already matched.
-		{"UnknownError", subject},
-		{"NotTrusted", subject},
-	}
-	for _, c := range accept {
-		if !signerOK(c.status, c.subject, want) {
-			t.Errorf("refused: %q / %q", c.status, c.subject)
+	for _, status := range []string{"Valid", "NotTrusted", "UnknownError"} {
+		if !signerOK(status, subject, want) {
+			t.Errorf("refused: %q", status)
 		}
 	}
 	reject := []struct{ status, subject string }{
@@ -211,11 +210,14 @@ func TestTheInstallerSignerIsTheSecondCheck(t *testing.T) {
 		{"NotSigned", subject},
 		{"HashMismatch", subject},
 		{"", subject},
+		{"SomethingNew", subject},
+		{"WARNING: something PowerShell said first", subject},
 		{"Valid", ""},
 		{"Valid", "CN=Somebody Else, O=Somebody Else Ltd, C=US"},
-		// the wanted text inside another field's value is not the organisation
 		{"Valid", "CN=O=WireGuard LLC Fan Club, O=Somebody Else Ltd"},
 		{"Valid", "CN=x, O=WireGuard LLC Holdings"},
+		// a quoted value can hold commas and imitate the organisation field
+		{"Valid", `CN="x, O=WireGuard LLC, y", O=Somebody Else Ltd`},
 	}
 	for _, c := range reject {
 		if signerOK(c.status, c.subject, want) {
@@ -224,5 +226,41 @@ func TestTheInstallerSignerIsTheSecondCheck(t *testing.T) {
 	}
 	if !signerOK("NotSigned", "", "") {
 		t.Errorf("an installer with no signer named must not be refused for its signature")
+	}
+}
+
+func TestTheSignerIsFoundByNameWhateverPowerShellPrintsFirst(t *testing.T) {
+	const subject = "CN=WireGuard LLC, O=WireGuard LLC, L=Boulder, S=Colorado, C=US"
+	outs := []string{
+		"PLSIG-STATUS:Valid\r\nPLSIG-SUBJECT:" + subject + "\r\n",
+		"#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><Obj S=\"progress\"></Obj></Objs>\r\nPLSIG-STATUS:Valid\r\nPLSIG-SUBJECT:" + subject,
+		"WARNING: a module said something\n\n  PLSIG-STATUS: Valid \nPLSIG-SUBJECT: " + subject + " \n",
+	}
+	for _, out := range outs {
+		status, got := parseSignerOutput(out)
+		if status != "Valid" || got != subject {
+			t.Errorf("from %q: status %q, subject %q", out, status, got)
+		}
+	}
+	if status, got := parseSignerOutput("PLSIG-STATUS:NotSigned\r\n"); status != "NotSigned" || got != "" {
+		t.Errorf("unsigned file: %q / %q", status, got)
+	}
+	if status, got := parseSignerOutput("Get-AuthenticodeSignature : file not found"); status != "" || got != "" {
+		t.Errorf("an error message was read as a signature: %q / %q", status, got)
+	}
+	// the first value wins: a later line cannot replace it
+	if status, _ := parseSignerOutput("PLSIG-STATUS:NotSigned\nPLSIG-STATUS:Valid"); status != "NotSigned" {
+		t.Errorf("a second status line replaced the first")
+	}
+}
+
+func TestInstallerExitCodesAndProcessorType(t *testing.T) {
+	for code, want := range map[int]bool{0: true, 3010: true, 1: false, 1603: false, 1618: false, -1: false} {
+		if msiExitOK(code) != want {
+			t.Errorf("exit code %d", code)
+		}
+	}
+	if !wireGuardInstallable(machineAMD64) || wireGuardInstallable(machineARM64) {
+		t.Errorf("processor type")
 	}
 }
