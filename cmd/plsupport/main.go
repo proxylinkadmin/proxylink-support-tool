@@ -32,7 +32,6 @@ import (
 	"fmt"
 	"image/png"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -55,21 +54,10 @@ import (
 var logoPNG []byte
 
 const (
-	defaultServer      = "https://app.proxylink.dev"
-	wireguardPath      = `C:\Program Files\WireGuard\wireguard.exe`
-	wireguardInstaller = "https://download.wireguard.com/windows-client/wireguard-installer.exe"
-	// A VERSIONED name, on purpose. Up to v9 this was the unversioned ultravnc-setup.exe; on
-	// 2026-10-10 the server replaced that file with 1.8.3.0 for its own deploy scripts, the hash
-	// below stopped matching, and every session on a PC without UltraVNC failed at this step for
-	// a month. A versioned URL can only ever serve the bytes this build was pinned against.
-	ultravncInstaller = "https://app.proxylink.dev/assets/ultravnc-setup-1.8.3.0.exe"
-
-	// PINNED. This is the SHA-256 of public/assets/ultravnc-setup-1.8.3.0.exe on app.proxylink.dev.
-	// The tool runs this installer as Administrator, so it verifies the bytes before executing
-	// them rather than trusting whatever the URL happens to serve. If that asset is ever
-	// replaced, this constant must be updated and the tool rebuilt and re-signed, or every
-	// session on a PC without UltraVNC will stop at "screen sharing setup failed".
-	ultravncInstallerSHA256 = "e9c22419ef3128a707b0d004a2c58e25459528c5c12d104dea56e5e662bd131e"
+	defaultServer = "https://app.proxylink.dev"
+	wireguardPath = `C:\Program Files\WireGuard\wireguard.exe`
+	// What is downloaded and run, and which server the tunnel may reach, is in trust.go
+	// (manifest), with the checks that guard it.
 
 	tunnelName       = "plsupport"
 	defaultUvncSvc   = "uvnc_service"
@@ -442,6 +430,8 @@ func onConnect() {
 // cannot answer from certain knowledge is not a safety question, it is a dialog they click
 // through, so it has to be phrased in the terms of the call they actually remember making.
 func confirmTechnician(who *whoResponse) bool {
+	// The names are the server's text inside OUR dialog. See cleanWhoField.
+	who = cleanWho(who)
 	from := who.Technician
 	if who.Company != "" {
 		from = fmt.Sprintf("%s (%s)", who.Technician, who.Company)
@@ -541,6 +531,14 @@ func runFlow(s *appState) {
 		fail(err.Error())
 		return
 	}
+	// Every field of the answer is checked HERE, before the first change to this machine.
+	// From this line on the tunnel's peer, endpoint and route and the firewall rule's remote
+	// address come from srv, which is compiled in, and never from the answer. See trust.go.
+	srv, err := validateRegister(reg)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
 	s.mu.Lock()
 	s.sessionLife = sessionLifeFrom(reg)
 	s.mu.Unlock()
@@ -560,7 +558,7 @@ func runFlow(s *appState) {
 	s.wgTouched = true
 	s.mu.Unlock()
 
-	if err := os.WriteFile(confPath, []byte(buildWgConf(privKey, reg)), 0600); err != nil {
+	if err := os.WriteFile(confPath, []byte(buildWgConf(privKey, reg, srv)), 0600); err != nil {
 		fail("could not write tunnel config")
 		return
 	}
@@ -594,7 +592,7 @@ func runFlow(s *appState) {
 	// Moving one and forgetting another drops the connection at the firewall, which surfaces
 	// as a timeout and reads as "ask them to open the tool again": confidently wrong, and
 	// pointing away from the real cause.
-	addVncFirewallRule(s, reg.AllowedIPs, vncPort)
+	addVncFirewallRule(s, firewallRemote(srv), vncPort)
 
 	setStatus("Notifying your technician...", "")
 	// Reported once, here, with the rest of what the technician needs to connect (#242).
@@ -771,12 +769,12 @@ func setupUltraVnc(passwdIni string, s *appState, multiMonitor bool) (int, error
 		// Record the firewall as we found it, before the installer adds anything to it.
 		snapshotFirewallRules()
 		setStatus("Downloading screen sharing (~5 MB)...", "")
-		if err := download(ultravncInstaller, vncSetupPath); err != nil {
+		if err := download(manifest.UltraVNC.URL, vncSetupPath); err != nil {
 			return 0, fmt.Errorf("download: %w", err)
 		}
 		// We are about to run this as Administrator. Verify the bytes are the ones we
 		// published before executing them.
-		if err := verifySHA256(vncSetupPath, ultravncInstallerSHA256); err != nil {
+		if err := verifySHA256(vncSetupPath, manifest.UltraVNC.SHA256); err != nil {
 			os.Remove(vncSetupPath)
 			return 0, err
 		}
@@ -1087,7 +1085,7 @@ func uninstallUltraVncSilently(dir string) {
 	os.Remove(legacyVncSetupPath)
 }
 
-func addVncFirewallRule(s *appState, allowedIPs string, port int) {
+func addVncFirewallRule(s *appState, remote string, port int) {
 	snap := s.snapshot()
 
 	// Only sweep when WE installed UltraVNC, and only rules that belong to the copy we
@@ -1133,14 +1131,11 @@ func addVncFirewallRule(s *appState, allowedIPs string, port int) {
 		}`, psEscape(fwSnapshotPath), psEscape(dir), firewallRuleName))
 	}
 
-	// Scope the rule to the one address that ever connects. The server hands us the peer
-	// it will reach us from (10.100.0.1/32); the rule used to allow the whole 10.100.0.0/16,
-	// which on a customer LAN numbered inside that range opened the screen to their entire
-	// network for the length of the session.
-	remote := strings.TrimSpace(allowedIPs)
-	if !validRemoteIP(remote) {
-		remote = "10.100.0.1/32"
-	}
+	// Scope the rule to the one address that ever connects, and take that address from this
+	// build, not from the server's answer (firewallRemote). Up to v9 the answer supplied it,
+	// so a server that lied could open the customer's screen-sharing port to any address it
+	// named. Before that the rule allowed the whole 10.100.0.0/16, which on a customer LAN
+	// numbered inside that range opened the screen to their entire network for the session.
 	runHidden(`C:\Windows\System32\netsh.exe`, "advfirewall", "firewall", "delete", "rule", "name="+firewallRuleName)
 	runHidden(`C:\Windows\System32\netsh.exe`, "advfirewall", "firewall", "add", "rule",
 		"name="+firewallRuleName, "protocol=TCP", "dir=in", fmt.Sprintf("localport=%d", port),
@@ -1161,18 +1156,6 @@ func snapshotFirewallRules() {
 	if err := os.WriteFile(fwSnapshotPath, []byte(out), 0600); err == nil {
 		lockDownPath(fwSnapshotPath, false)
 	}
-}
-
-// validRemoteIP accepts a single IP or CIDR, which is all the server ever sends and all
-// netsh should ever be handed from a network response.
-func validRemoteIP(v string) bool {
-	if v == "" {
-		return false
-	}
-	if _, _, err := net.ParseCIDR(v); err == nil {
-		return true
-	}
-	return net.ParseIP(v) != nil
 }
 
 func removeVncFirewallRule() {
@@ -1396,59 +1379,39 @@ func generateWireGuardKeypair() (privB64, pubB64 string, err error) {
 	return base64.StdEncoding.EncodeToString(priv[:]), base64.StdEncoding.EncodeToString(pub[:]), nil
 }
 
-func buildWgConf(privateKey string, reg *registerResponse) string {
-	return fmt.Sprintf("[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n\n[Peer]\nPublicKey = %s\nPresharedKey = %s\nAllowedIPs = %s\nEndpoint = %s\nPersistentKeepalive = %d\n",
-		privateKey, reg.VpnIP, reg.DNS, reg.ServerPublicKey, reg.PresharedKey, reg.AllowedIPs, reg.Endpoint, reg.Keepalive)
-}
-
+// downloadAndInstallWireGuard installs the one WireGuard version this build names.
+//
+// Up to v9 this ran WireGuard's bootstrapper, which fetches whatever is newest: nothing to
+// pin, so any file with a valid signature from anybody was run as Administrator. Now the
+// bytes must match the hash compiled into this binary, and the signer is checked as well.
 func downloadAndInstallWireGuard() error {
-	tmp := filepath.Join(workDir, "wireguard-installer.exe")
-	if err := download(wireguardInstaller, tmp); err != nil {
+	tmp := filepath.Join(workDir, "wireguard.msi")
+	defer os.Remove(tmp)
+	if err := download(manifest.WireGuardMSI.URL, tmp); err != nil {
 		return err
 	}
-	// About to run as Administrator. We cannot pin a hash for someone else's installer, because
-	// they publish new versions, so we require a valid Authenticode signature instead.
-	if err := verifyAuthenticode(tmp); err != nil {
-		os.Remove(tmp)
+	if err := verifySHA256(tmp, manifest.WireGuardMSI.SHA256); err != nil {
 		return err
 	}
-	if _, err := runHiddenFor(5*time.Minute, tmp, "/S"); err != nil {
+	if err := verifySigner(tmp, manifest.WireGuardMSI.Signer); err != nil {
+		return err
+	}
+	// DO_NOT_LAUNCH=1 is WireGuard's own installer property: install, do not open its window
+	// on the customer's desktop.
+	if _, err := runHiddenFor(5*time.Minute, `C:\Windows\System32\msiexec.exe`,
+		"/i", tmp, "/qn", "/norestart", "DO_NOT_LAUNCH=1"); err != nil {
 		return err
 	}
 	for i := 0; i < 30; i++ {
 		if fileExists(wireguardPath) {
-			os.Remove(tmp)
 			return nil
 		}
 		time.Sleep(1 * time.Second)
 	}
-	os.Remove(tmp)
 	return fmt.Errorf("WireGuard install did not complete")
 }
 
 // ── API ────────────────────────────────────────────────────────────────────────
-
-type registerResponse struct {
-	VpnIP           string `json:"vpn_ip"`
-	PresharedKey    string `json:"preshared_key"`
-	ServerPublicKey string `json:"server_public_key"`
-	Endpoint        string `json:"endpoint"`
-	AllowedIPs      string `json:"allowed_ips"`
-	DNS             string `json:"dns"`
-	Keepalive       int    `json:"keepalive"`
-	VncPasswordIni  string `json:"vnc_password_ini"`
-	ExpiresAt       string `json:"expires_at"`
-
-	// The server's own clock, read from the response's Date header, so the expiry above can
-	// be turned into a duration without trusting this machine's time. See sessionLifeFrom.
-	serverNow time.Time
-}
-
-// whoResponse is who the server says is asking to connect.
-type whoResponse struct {
-	Technician string `json:"technician"`
-	Company    string `json:"company"`
-}
 
 // apiWho asks the server who created this session, BEFORE anything on this machine is
 // touched. The answer comes from ProxyLink's own records, a caller cannot supply it,
@@ -1491,8 +1454,9 @@ func apiRegister(server, code, pubKey string) (*registerResponse, error) {
 		return nil, fmt.Errorf("too many attempts, wait a moment")
 	}
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("server error %d: %s", resp.StatusCode, string(b))
+		// The status only. The body is the server's text, and it used to be shown, up to
+		// 4096 bytes of it, inside this signed program's window.
+		return nil, fmt.Errorf("server error %d", resp.StatusCode)
 	}
 	var r registerResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&r); err != nil {
@@ -1698,11 +1662,23 @@ func verifySHA256(path, want string) error {
 	return nil
 }
 
-// verifyAuthenticode requires Windows itself to consider the file's signature valid.
-func verifyAuthenticode(path string) error {
+// verifySigner is the second check on an installer, after its pinned hash. See signerOK.
+func verifySigner(path, want string) error {
+	if want == "" {
+		return nil
+	}
 	out, err := runPowerShell(fmt.Sprintf(
-		`(Get-AuthenticodeSignature -LiteralPath '%s').Status`, psEscape(path)))
-	if err != nil || strings.TrimSpace(out) != "Valid" {
+		`$s = Get-AuthenticodeSignature -LiteralPath '%s'; [string]$s.Status; if ($s.SignerCertificate) { $s.SignerCertificate.Subject }`,
+		psEscape(path)))
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r", ""), "\n")
+	status, subject := "", ""
+	if len(lines) > 0 {
+		status = lines[0]
+	}
+	if len(lines) > 1 {
+		subject = lines[1]
+	}
+	if err != nil || !signerOK(status, subject, want) {
 		return fmt.Errorf("installer signature could not be verified")
 	}
 	return nil

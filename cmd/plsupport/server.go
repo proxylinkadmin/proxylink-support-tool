@@ -9,9 +9,6 @@ import (
 	"strings"
 )
 
-// The only hosts -server= may name. See allowedServer.
-var serverHosts = []string{"app.proxylink.dev", "proxylink.dev"}
-
 // allowedServer accepts only ProxyLink's own hosts over HTTPS. Anything else is ignored and
 // the build-time default stands, so a bad flag degrades to the correct server rather than
 // to a chosen one.
@@ -30,7 +27,7 @@ func allowedServer(raw string) (string, bool) {
 		return "", false
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	for _, allowed := range serverHosts {
+	for _, allowed := range manifest.APIHosts {
 		if host == allowed {
 			return "https://" + host, true
 		}
