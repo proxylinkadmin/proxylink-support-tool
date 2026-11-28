@@ -6,7 +6,7 @@ import "testing"
 
 // The -server= flag chooses which server tells the customer WHO is asking to connect, where
 // the tunnel dials, and what password guards their screen. Every vector below was raised
-// against this function during the 2026-09-04 adversarial review; each one that gets through
+// against this function when this function was tested with hostile input; each one that gets through
 // hands an attacker our code signature. A failure here is not a style regression.
 func TestAllowedServerRejectsEverythingButOurHosts(t *testing.T) {
 	reject := []string{
@@ -76,10 +76,10 @@ func TestAllowedServerRejectsEverythingButOurHosts(t *testing.T) {
 
 // ── VNC port selection ────────────────────────────────────────────────────────
 //
-// 2026-09-23: a customer's PC already ran TightVNC on 5900, so our UltraVNC never got the
-// port. guacd connected to THEIR server, was refused, and the technician saw a blank screen.
-// We do not take the port from them: our rule is explicit that a service predating us is
-// the customer's - so we step around it instead.
+// A PC that already runs TightVNC on 5900: our UltraVNC never gets the port, guacd
+// connects to THEIR server, is refused, and the technician sees a blank screen.
+// We do not take the port from them. A service that was there before us is the
+// customer's, so we step around it instead.
 
 func TestPickVncPortsPrefers5900WhenFree(t *testing.T) {
 	vnc, http, _ := pickVncPorts(0)
@@ -119,7 +119,7 @@ func TestPickVncPortsReusesThePortWeAlreadyToldTheServer(t *testing.T) {
 	}
 }
 
-// The bug this file exists for: on 2026-09-23 a machine running TightVNC on 5900 got winvnc
+// The case this file exists for: a machine running TightVNC on 5900 got winvnc
 // pointed at 5900 anyway. portFree was a BIND test, and on Windows a process holding
 // 0.0.0.0:5900 leaves 127.0.0.1:5900 bindable, so the probe said "free" about a port that was
 // actively serving. The fix is to ask the OS what is listening. This test is that question:

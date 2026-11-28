@@ -885,7 +885,7 @@ func setupUltraVnc(passwdIni string, s *appState) (int, error) {
 //
 // This exists because every other signal lies. The service-start loop below is explicitly
 // best-effort and returns nil even when the service never reached RUNNING, so "setup
-// succeeded" is not evidence. An RFB banner is not evidence either: the whole incident this
+// succeeded" is not evidence. An RFB banner is not evidence either: the failure this
 // fixes was guacd getting a perfectly good banner from somebody else's VNC server. Only the
 // owning process answers the question actually being asked.
 // init wires the platform-specific half of the port probe. portFree lives in ports.go with no
@@ -899,7 +899,7 @@ func init() {
 // This is the authoritative answer to "is that port in use", and the reason it exists: a bind
 // test is NOT that answer on Windows. A process holding 0.0.0.0:N leaves 127.0.0.1:N bindable,
 // so a bind probe calls an occupied port free, which is how a machine running TightVNC on
-// 5900 got winvnc pointed at 5900 (2026-09-23). Returns nil when we cannot ask, and nil means
+// 5900 got winvnc pointed at 5900. Returns nil when we cannot ask, and nil means
 // "no information", never "nothing is listening": the caller falls back to the other probes.
 func windowsListeningPorts() map[int]bool {
 	out, err := runPowerShell(
@@ -1150,7 +1150,7 @@ func cleanup(s *appState) {
 	// wait expired while the install was still going, teardown ran to completion, the process
 	// exited, and the install then finished behind it, writing our session password into the
 	// ini and starting the VNC service, with the state file already deleted so the next
-	// launch would not repair it. That is the outcome this whole audit exists to prevent,
+	// launch would not repair it. That is the outcome this wait exists to prevent,
 	// reached without an attacker.
 	flowFinished := waitFor(&s.flow, 12*time.Minute)
 

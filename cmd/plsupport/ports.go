@@ -23,7 +23,7 @@ var platformListeners func() map[int]bool
 // "is anything serving here?": a process holding 0.0.0.0:N without SO_EXCLUSIVEADDRUSE leaves
 // the more specific 127.0.0.1:N bindable, so the bind succeeds and the port looks free. That
 // is exactly how we handed 5900 to winvnc on a machine where TightVNC was already serving it
-// (2026-09-23): the probe was confident and wrong. So:
+// The probe was confident and wrong. So:
 //
 //  1. does the OS list a listener on it?   (authoritative, Windows only)
 //  2. does anything ANSWER a connection?   (catches a server we cannot see in the table)
@@ -56,7 +56,7 @@ func portFreeWith(port int, listening map[int]bool) bool {
 //
 // 5900 is the default and stays the first choice, so nothing changes on the overwhelming
 // majority of machines. When another VNC server already holds it (TightVNC, RealVNC, or an
-// MSP's own UltraVNC) we step AROUND it rather than taking the port: our rule is explicit
+// MSP's own UltraVNC) we step AROUND it rather than taking the port: the rule is
 // that a service predating us is the customer's, and TightVNC in particular we have never
 // deployed and never touch.
 //
