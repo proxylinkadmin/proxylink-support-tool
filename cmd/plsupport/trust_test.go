@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -708,6 +709,37 @@ func TestAnEmptyValueNeverMatchesAnEmptyValue(t *testing.T) {
 		// Kept, not dropped: an unread value is a failed read, and a later run can read it.
 		if action, reason := decideWireGuardRemoval(f); action != wgLeave || reason != wgReasonCouldNotCheck {
 			t.Errorf("%s: action %d %q", name, action, reason)
+		}
+	}
+}
+
+func TestTellServerReady(t *testing.T) {
+	lost := errors.New("lost")
+	cases := []struct {
+		name        string
+		posts       []error // answer of each try
+		activeOnTry int     // the server says "active" from this failed try on (0 = never)
+		stopOnPause int     // the session is stopped at this pause (0 = never)
+		want        bool
+		wantPosts   int
+	}{
+		{"first try answers", []error{nil}, 0, 0, true, 1},
+		{"second try answers", []error{lost, nil}, 0, 0, true, 2},
+		{"third try answers", []error{lost, lost, nil}, 0, 0, true, 3},
+		{"never answers", []error{lost, lost, lost}, 0, 0, false, 3},
+		{"arrived, the answer was lost", []error{lost}, 1, 0, true, 1},
+		{"refused on the second try because the first arrived", []error{lost, lost}, 2, 0, true, 2},
+		{"stopped while waiting", []error{lost, lost, lost}, 0, 1, false, 1},
+	}
+	for _, c := range cases {
+		posts, pauses := 0, 0
+		got := tellServerReady(
+			func() error { posts++; return c.posts[posts-1] },
+			func() bool { return c.activeOnTry > 0 && posts >= c.activeOnTry },
+			func() bool { pauses++; return pauses != c.stopOnPause },
+		)
+		if got != c.want || posts != c.wantPosts {
+			t.Errorf("%s: got %v after %d tries, want %v after %d", c.name, got, posts, c.want, c.wantPosts)
 		}
 	}
 }

@@ -644,3 +644,27 @@ func closingCountdown(detail string, seconds int) string {
 	}
 	return fmt.Sprintf("%s\nThis window closes in %d %s.", detail, seconds, unit)
 }
+
+// One lost request must not cost the customer the session: by this point WireGuard and the
+// screen sharing are up, and "could not notify technician" sends them back to the start.
+// Seen once in nine connects on the lab VM (2026-12-02): the request never reached the server.
+const (
+	readyAttempts   = 3
+	readyRetryPause = 2 * time.Second
+)
+
+// tellServerReady reports whether the server knows the session is ready.
+//
+// After a failed try the server is asked, because a request can arrive while its answer is
+// lost, and the second try would then be refused (the session is no longer waiting). pause
+// runs between tries, on a fresh connection, and returns false when the session was stopped.
+func tellServerReady(post func() error, isActive func() bool, pause func() bool) bool {
+	for try := 1; ; try++ {
+		if post() == nil || isActive() {
+			return true
+		}
+		if try == readyAttempts || !pause() {
+			return false
+		}
+	}
+}

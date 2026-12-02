@@ -222,8 +222,9 @@ func runGUI() {
 	// Not taken on the -cleanup path: that is the way out when this window is stuck, and it
 	// must work while the stuck copy still holds the mutex.
 	if !takeSingleInstance() {
+		// On top and in front: with no owner window it opened behind the running copy.
 		walk.MsgBox(nil, "ProxyLink Support", "ProxyLink Support is already running on this PC.",
-			walk.MsgBoxOK|walk.MsgBoxIconInformation)
+			walk.MsgBoxOK|walk.MsgBoxIconInformation|walk.MsgBoxSetForeground|walk.MsgBoxTopMost)
 		return
 	}
 
@@ -728,7 +729,22 @@ func runFlow(s *appState) {
 	}
 	setFlowStatus("Notifying your technician...", "")
 	// Reported once, here, with the rest of what the technician needs to connect (#242).
-	if err := apiReady(s.server, s.code, vncPort, monitors); err != nil {
+	if !tellServerReady(
+		func() error { return apiReady(s.server, s.code, vncPort, monitors) },
+		func() bool {
+			// A fresh connection for the question too: the one that just failed may be dead.
+			apiClient.CloseIdleConnections()
+			status, _, err := apiStatus(s.server, s.code)
+			return err == nil && status == "active"
+		},
+		func() bool {
+			apiClient.CloseIdleConnections()
+			time.Sleep(readyRetryPause)
+			return !stopped()
+		}) {
+		if stopped() {
+			return
+		}
 		fail("could not notify technician")
 		return
 	}
