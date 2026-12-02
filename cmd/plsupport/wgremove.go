@@ -53,6 +53,10 @@ var singleInstance windows.Handle
 // "Access denied" counts as "already running": it means the name exists and belongs to a
 // copy started by somebody else on this PC. Any other failure lets the tool run, because a
 // PC that cannot create a mutex must still be able to get support.
+//
+// TODO: any program on the PC can create this name first and so keep the tool from starting
+// (it gains nothing else by it). Telling a real second copy from a squatter needs the mutex
+// to carry an owner we can check. Not in this change.
 func takeSingleInstance() bool {
 	name, err := windows.UTF16PtrFromString(singleInstanceName)
 	if err != nil {
@@ -68,19 +72,12 @@ func takeSingleInstance() bool {
 
 // ── the Uninstall entry ──────────────────────────────────────────────────────────
 
-type wgUninstallEntry struct {
-	Code          string // the subkey's name, which for an MSI product is its product code
-	InstallSource string
-	InstallDate   string
-	View32        bool // found in the 32-bit view of the registry
-}
-
 // findWireGuardEntries returns every Uninstall entry that is WireGuard's own installer:
 // DisplayName exactly "WireGuard", Publisher exactly "WireGuard LLC". Both registry views
 // are read, so a second WireGuard in the 32-bit view makes the answer "more than one" and
 // not "one".
-func findWireGuardEntries() ([]wgUninstallEntry, error) {
-	var found []wgUninstallEntry
+func findWireGuardEntries() ([]wgEntry, error) {
+	var found []wgEntry
 	for _, view := range []uint32{registry.WOW64_64KEY, registry.WOW64_32KEY} {
 		root, err := registry.OpenKey(registry.LOCAL_MACHINE, uninstallKey, registry.ENUMERATE_SUB_KEYS|view)
 		if errors.Is(err, registry.ErrNotExist) {
@@ -107,7 +104,7 @@ func findWireGuardEntries() ([]wgUninstallEntry, error) {
 			if display == "WireGuard" && publisher == "WireGuard LLC" {
 				source, _, _ := k.GetStringValue("InstallSource")
 				date, _, _ := k.GetStringValue("InstallDate")
-				found = append(found, wgUninstallEntry{
+				found = append(found, wgEntry{
 					Code: name, InstallSource: source, InstallDate: date,
 					View32: view == registry.WOW64_32KEY,
 				})
@@ -118,18 +115,15 @@ func findWireGuardEntries() ([]wgUninstallEntry, error) {
 	return found, nil
 }
 
-// theWireGuardEntry returns the entry when there is exactly one, it is in the 64-bit view
-// (the installer this build names is the x64 one) and its name is a product code. Zero, two,
-// or anything odd is "no unambiguous entry".
-func theWireGuardEntry() (wgUninstallEntry, bool, error) {
+// theWireGuardEntry is the one unambiguous entry on this PC right now. The rule is
+// theWireGuardEntryOf, in trust.go.
+func theWireGuardEntry() (wgEntry, bool, error) {
 	entries, err := findWireGuardEntries()
 	if err != nil {
-		return wgUninstallEntry{}, false, err
+		return wgEntry{}, false, err
 	}
-	if len(entries) != 1 || entries[0].View32 || !guidOK(entries[0].Code) {
-		return wgUninstallEntry{}, false, nil
-	}
-	return entries[0], true, nil
+	entry, ok := theWireGuardEntryOf(entries)
+	return entry, ok, nil
 }
 
 // folderCreated is when Windows says the folder was created. A reinstall into a folder that
@@ -153,10 +147,20 @@ func folderCreated(path string) (time.Time, error) {
 // with enough about it to recognise later whether it is still the same install.
 //
 // Best-effort, and silent when it cannot be sure which entry is ours: no marker means
-// WireGuard stays for good, which is what every build before this one did.
-func writeWireGuardMarker() {
-	entry, ok, err := theWireGuardEntry()
-	if err != nil || !ok {
+// WireGuard stays for good, which is what every build before this one did. before is what
+// Windows listed before our installer ran; the rule is wgMarkerEntry, in trust.go.
+//
+// TODO: a kill during our own install leaves WireGuard with no marker, so it stays. A
+// "pending install" value written before msiexec starts, and looked at by recovery, would
+// close that. Not in this change: it needs its own rule for telling our half-finished
+// install from one somebody else started in the same minute.
+func writeWireGuardMarker(before []wgEntry) {
+	after, err := findWireGuardEntries()
+	if err != nil {
+		return
+	}
+	entry, ok := wgMarkerEntry(before, after)
+	if !ok {
 		return
 	}
 	created, err := folderCreated(wireguardDir)
@@ -352,7 +356,7 @@ func gatherWireGuardFacts(marker wgMarker, tunnelGone bool) wgFacts {
 	if err != nil {
 		f.ProbeFailed = true
 	}
-	if ok && strings.EqualFold(entry.Code, marker.ProductCode) {
+	if ok && sameProductCode(entry.Code, marker.ProductCode) {
 		f.EntryPresent = true
 		f.EntryInstallSource = entry.InstallSource
 		f.EntryInstallDate = entry.InstallDate
@@ -428,7 +432,7 @@ func removeWireGuardIfOurs(beforeUninstall func()) wgOutcome {
 	// The product code handed to msiexec is the one Windows holds NOW, read again here and
 	// checked again, never the marker's copy of it.
 	entry, ok, err := theWireGuardEntry()
-	if err != nil || !ok || !strings.EqualFold(entry.Code, marker.ProductCode) {
+	if err != nil || !ok || !sameProductCode(entry.Code, marker.ProductCode) {
 		return done(wgReasonCouldNotCheck)
 	}
 	if beforeUninstall != nil {

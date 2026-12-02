@@ -327,7 +327,6 @@ func TestEveryRuleThatLeavesWireGuardInstalled(t *testing.T) {
 		{"another install source", func(f *wgFacts) { f.EntryInstallSource = `C:\Users\maria\Downloads\` }, wgLeaveAndDropMarker, wgReasonReinstalled},
 		{"install source differs in case only", func(f *wgFacts) { f.EntryInstallSource = strings.ToLower(f.EntryInstallSource) }, wgLeaveAndDropMarker, wgReasonReinstalled},
 		{"another install date", func(f *wgFacts) { f.EntryInstallDate = "20261203" }, wgLeaveAndDropMarker, wgReasonReinstalled},
-		{"install date gone", func(f *wgFacts) { f.EntryInstallDate = "" }, wgLeaveAndDropMarker, wgReasonReinstalled},
 		{"folder created at another time", func(f *wgFacts) { f.FolderCreated = f.FolderCreated.Add(100 * time.Nanosecond) }, wgLeaveAndDropMarker, wgReasonReinstalled},
 		{"folder time unreadable now", func(f *wgFacts) { f.FolderCreated = time.Time{} }, wgLeaveAndDropMarker, wgReasonReinstalled},
 		{"folder time unreadable in the marker and now", func(f *wgFacts) { f.FolderCreated, f.Marker.FolderCreated = time.Time{}, time.Time{} }, wgLeaveAndDropMarker, wgReasonReinstalled},
@@ -403,6 +402,20 @@ func TestTheOrderOfTheWireGuardRules(t *testing.T) {
 		{"reinstalled by someone and in use", func(f *wgFacts) {
 			f.EntryPresent = false
 			otherTunnel(f)
+		}, wgLeaveAndDropMarker, wgReasonReinstalled},
+		{"our tunnel still there AND a question could not be asked", func(f *wgFacts) {
+			f.OurTunnelGone, f.ProbeFailed = false, true
+		}, wgLeave, wgReasonCouldNotCheck},
+		{"an unread value and our tunnel still there", func(f *wgFacts) {
+			f.EntryInstallDate = ""
+			f.OurTunnelGone = false
+		}, wgLeave, wgReasonCouldNotCheck},
+		{"an unread value and another tunnel", func(f *wgFacts) {
+			f.EntryInstallSource = ""
+			otherTunnel(f)
+		}, wgLeave, wgReasonCouldNotCheck},
+		{"no entry for our product code, so nothing of it could be read", func(f *wgFacts) {
+			f.EntryPresent, f.EntryInstallSource, f.EntryInstallDate = false, "", ""
 		}, wgLeaveAndDropMarker, wgReasonReinstalled},
 		// The one that keeps the marker although somebody else's tunnel is in plain sight:
 		// while our own tunnel is still there the next run must be able to come back.
@@ -511,7 +524,8 @@ func TestWhatTheUninstallersAnswerMeans(t *testing.T) {
 		{"fatal error", 1603, false, false, wgUninstallKeep, wgReasonUninstallFailed},
 		{"fatal error although the entry is gone", 1603, false, true, wgUninstallKeep, wgReasonUninstallFailed},
 		{"cancelled", 1602, false, false, wgUninstallKeep, wgReasonUninstallFailed},
-		{"restart started", 1641, false, true, wgUninstallKeep, wgReasonUninstallFailed},
+		{"1641, Windows started a restart, entry gone", 1641, false, true, wgUninstallKeep, wgReasonUninstallFailed},
+		{"1641, entry still there", 1641, false, false, wgUninstallKeep, wgReasonUninstallFailed},
 		{"exit 1", 1, false, false, wgUninstallKeep, wgReasonUninstallFailed},
 		{"msiexec could not be started", -1, false, false, wgUninstallKeep, wgReasonUninstallFailed},
 		{"timeout", -1, true, false, wgUninstallKeep, wgReasonUninstallTimeout},
@@ -527,51 +541,173 @@ func TestWhatTheUninstallersAnswerMeans(t *testing.T) {
 }
 
 func TestEverythingHasBeenRemovedIsOnlySaidWhenItIsTrue(t *testing.T) {
+	const reassurance = "No connection of ours remains on this PC."
+	const again = "Start this tool again"
+	ours := func(reason string) wgOutcome {
+		return wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: reason}
+	}
 	cases := []struct {
 		name               string
 		o                  wgOutcome
 		finished, oursLeft bool
-		everything, stay   bool
+		everything         bool
+		seconds            int
 		contains           string
 	}{
-		{"WireGuard removed", wgOutcome{Removed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonRemoved}, true, false, true, false, "including WireGuard"},
-		{"removed, file lingers until a restart", wgOutcome{Removed: true, Installed: true, TunnelGone: true, MarkerSeen: true}, true, false, true, false, "including WireGuard"},
-		{"no WireGuard on the PC at all", wgOutcome{TunnelGone: true, Reason: wgReasonNotOurs}, true, false, true, false, "Everything has been removed."},
-		{"the customer's own WireGuard", wgOutcome{Installed: true, TunnelGone: true, Reason: wgReasonNotOurs}, true, false, false, false, "was already on this PC"},
-		{"ours, something else uses it", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonInUse}, true, true, false, true, "something else on this PC uses it"},
-		{"ours, marker expired", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonMarkerExpired}, true, true, false, true, "it was already on this PC"},
-		{"ours, reinstalled", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonReinstalled}, true, true, false, true, "it was already on this PC"},
-		{"ours, Windows busy", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonUninstallBusy}, true, true, false, true, "Windows was busy"},
-		{"ours, uninstall failed", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonUninstallFailed}, true, true, false, true, "Windows was busy"},
-		{"ours, uninstall timed out", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonUninstallTimeout}, true, true, false, true, "Windows was busy"},
-		{"ours, could not check", wgOutcome{Installed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonCouldNotCheck}, true, true, false, true, "Windows was busy"},
-		{"installed this run, no marker could be written", wgOutcome{Installed: true, TunnelGone: true, Reason: wgReasonNotOurs}, true, true, false, true, "could not confirm"},
-		{"our tunnel is still there", wgOutcome{Installed: true, MarkerSeen: true, Reason: wgReasonOurTunnel}, true, true, false, true, "tunnel entry"},
-		{"setup was still running", wgOutcome{Installed: true, Reason: wgReasonSetupRunning}, false, true, false, true, "next time this tool is opened"},
-		{"setup was still running, no WireGuard yet", wgOutcome{TunnelGone: true, Reason: wgReasonSetupRunning}, false, false, false, true, "next time this tool is opened"},
+		{"WireGuard removed", wgOutcome{Removed: true, TunnelGone: true, MarkerSeen: true, Reason: wgReasonRemoved}, true, false, true, closeAfterClean, "including WireGuard"},
+		{"removed, file lingers until a restart", wgOutcome{Removed: true, Installed: true, TunnelGone: true, MarkerSeen: true}, true, false, true, closeAfterClean, "including WireGuard"},
+		{"no WireGuard on the PC at all", wgOutcome{TunnelGone: true, Reason: wgReasonNotOurs}, true, false, true, closeAfterClean, "Everything has been removed."},
+		{"no WireGuard, but our tunnel entry is still there", wgOutcome{Reason: wgReasonNotOurs}, true, false, false, closeAfterLeft, again},
+		{"the customer's own WireGuard", wgOutcome{Installed: true, TunnelGone: true, Reason: wgReasonNotOurs}, true, false, false, closeAfterClean, "was already on this PC"},
+		{"the customer's own WireGuard, our tunnel still in it", wgOutcome{Installed: true, Reason: wgReasonNotOurs}, true, false, false, closeAfterLeft, again},
+		{"ours, something else uses it", ours(wgReasonInUse), true, true, false, closeAfterLeft, "something else on this PC uses it"},
+		{"ours, marker expired", ours(wgReasonMarkerExpired), true, true, false, closeAfterLeft, "it was already on this PC"},
+		{"ours, reinstalled", ours(wgReasonReinstalled), true, true, false, closeAfterLeft, "it was already on this PC"},
+		{"ours, Windows busy", ours(wgReasonUninstallBusy), true, true, false, closeAfterLeft, "Windows was busy"},
+		{"ours, uninstall failed", ours(wgReasonUninstallFailed), true, true, false, closeAfterLeft, "Windows was busy"},
+		{"ours, uninstall timed out", ours(wgReasonUninstallTimeout), true, true, false, closeAfterLeft, "Windows was busy"},
+		{"ours, could not check", ours(wgReasonCouldNotCheck), true, true, false, closeAfterLeft, "could not confirm that nothing else uses WireGuard"},
+		{"ours, Windows does not know the product but the file is there", ours(wgReasonAlreadyGone), true, true, false, closeAfterLeft, "Windows no longer lists WireGuard"},
+		{"installed this run, no marker could be written", wgOutcome{Installed: true, TunnelGone: true, Reason: wgReasonNotOurs}, true, true, false, closeAfterLeft, "could not confirm that it is safe"},
+		{"our tunnel is still there", wgOutcome{Installed: true, MarkerSeen: true, Reason: wgReasonOurTunnel}, true, true, false, closeAfterLeft, again},
+		{"not started as administrator", wgOutcome{Installed: true, MarkerSeen: true, Reason: wgReasonNotElevated}, true, true, false, closeAfterLeft, "not started as administrator, so nothing could be removed"},
+		{"not started as administrator, no WireGuard", wgOutcome{TunnelGone: true, Reason: wgReasonNotElevated}, true, false, false, closeAfterLeft, "not started as administrator"},
+		{"setup was still running", wgOutcome{Installed: true, Reason: wgReasonSetupRunning}, false, true, false, closeAfterLeft, again},
+		{"setup was still running, no WireGuard yet", wgOutcome{TunnelGone: true, Reason: wgReasonSetupRunning}, false, false, false, closeAfterLeft, again},
+		// Cannot happen (a removal needs the tunnel gone first), and still must not be called clean.
+		{"removed, yet our tunnel entry is reported there", wgOutcome{Removed: true, MarkerSeen: true}, true, false, false, closeAfterLeft, again},
 	}
 	for _, c := range cases {
-		detail, stay := closingText(c.o, c.finished, c.oursLeft)
+		detail, seconds := closingText(c.o, c.finished, c.oursLeft)
 		if got := strings.Contains(detail, "Everything has been removed"); got != c.everything {
 			t.Errorf("%s: says everything was removed = %v: %q", c.name, got, detail)
 		}
-		if stay != c.stay {
-			t.Errorf("%s: window stays = %v", c.name, stay)
+		if seconds != c.seconds {
+			t.Errorf("%s: closes after %d seconds", c.name, seconds)
 		}
 		if !strings.Contains(detail, c.contains) {
 			t.Errorf("%s: %q does not say %q", c.name, detail, c.contains)
 		}
-		// "No connection of ours" is a promise about the tunnel: never while it is still there.
-		if strings.Contains(detail, "no connection of ours") && (!c.o.TunnelGone || !c.finished) {
+		// The reassurance is a promise about the tunnel: never while it is still there, never
+		// when setup was still running, never when nothing could be removed.
+		promised := strings.Contains(detail, reassurance)
+		if promised && (!c.o.TunnelGone || !c.finished || c.o.Reason == wgReasonNotElevated) {
 			t.Errorf("%s: promises no connection of ours: %q", c.name, detail)
 		}
-		if strings.ContainsRune(detail, '\u2014') || !strings.HasSuffix(detail, "You can close this window.") {
-			t.Errorf("%s: wording: %q", c.name, detail)
+		// Whenever WireGuard stays and the tunnel is verifiably gone, the promise is made.
+		stays := c.finished && c.o.Installed && !c.o.Removed && c.o.Reason != wgReasonNotElevated
+		if stays && c.o.TunnelGone && !promised {
+			t.Errorf("%s: WireGuard stays and the customer is not told it holds nothing of ours: %q", c.name, detail)
 		}
-		for _, line := range strings.Split(detail, "\n") {
+		// And when the tunnel is not gone, that is said, with what to do about it.
+		if c.finished && !c.o.TunnelGone && !strings.Contains(detail, again) {
+			t.Errorf("%s: our tunnel is not gone and the text does not say how to finish: %q", c.name, detail)
+		}
+		// Only Windows being busy may be blamed on Windows being busy.
+		busy := c.o.Reason == wgReasonUninstallBusy || c.o.Reason == wgReasonUninstallFailed || c.o.Reason == wgReasonUninstallTimeout
+		if strings.Contains(detail, "Windows was busy") && !busy {
+			t.Errorf("%s: blames Windows being busy: %q", c.name, detail)
+		}
+		shown := closingCountdown(detail, seconds)
+		if strings.ContainsRune(shown, '\u2014') || strings.Count(shown, "\n") > 2 {
+			t.Errorf("%s: wording or more than three lines: %q", c.name, shown)
+		}
+		for _, line := range strings.Split(shown, "\n") {
 			if len(line) > 100 {
 				t.Errorf("%s: a line of %d characters will not fit the window: %q", c.name, len(line), line)
 			}
+		}
+	}
+}
+
+func TestTheWindowAlwaysSaysWhenItCloses(t *testing.T) {
+	if closeAfterClean != 10 || closeAfterLeft != 30 {
+		t.Fatalf("closing times changed: %d and %d", closeAfterClean, closeAfterLeft)
+	}
+	if got := closingCountdown("Everything has been removed.", 10); got != "Everything has been removed.\nThis window closes in 10 seconds." {
+		t.Errorf("%q", got)
+	}
+	if got := closingCountdown("x", 1); got != "x\nThis window closes in 1 second." {
+		t.Errorf("%q", got)
+	}
+}
+
+// What may be written down as "we installed this WireGuard".
+func TestTheMarkerIsWrittenOnlyForAnInstallThatIsPlainlyOurs(t *testing.T) {
+	one := wgEntry{Code: wgTestCode, InstallSource: `C:\ProgramData\ProxyLinkSupport\`, InstallDate: "20261202"}
+	other := wgEntry{Code: "{11111111-2222-3333-4444-555555555555}", InstallSource: `C:\Users\maria\Downloads\`, InstallDate: "20250101"}
+	with := func(change func(e *wgEntry)) wgEntry { e := one; change(&e); return e }
+	cases := []struct {
+		name          string
+		before, after []wgEntry
+		write         bool
+	}{
+		{"none before, one after", nil, []wgEntry{one}, true},
+		{"one before", []wgEntry{other}, []wgEntry{one}, false},
+		{"the same one before", []wgEntry{one}, []wgEntry{one}, false},
+		{"one before, in the 32-bit view", []wgEntry{with(func(e *wgEntry) { e.View32 = true })}, []wgEntry{one}, false},
+		{"none after", nil, nil, false},
+		{"two after", nil, []wgEntry{one, other}, false},
+		{"one after and a second in the 32-bit view", nil, []wgEntry{one, with(func(e *wgEntry) { e.View32 = true })}, false},
+		{"the one after is in the 32-bit view", nil, []wgEntry{with(func(e *wgEntry) { e.View32 = true })}, false},
+		{"the one after is not a product code", nil, []wgEntry{with(func(e *wgEntry) { e.Code = "WireGuard" })}, false},
+		{"no install source", nil, []wgEntry{with(func(e *wgEntry) { e.InstallSource = "" })}, false},
+		{"no install date", nil, []wgEntry{with(func(e *wgEntry) { e.InstallDate = "" })}, false},
+		{"neither", nil, []wgEntry{with(func(e *wgEntry) { e.InstallSource, e.InstallDate = "", "" })}, false},
+	}
+	for _, c := range cases {
+		entry, ok := wgMarkerEntry(c.before, c.after)
+		if ok != c.write {
+			t.Errorf("%s: marker written = %v", c.name, ok)
+		}
+		if ok && entry != one {
+			t.Errorf("%s: wrote down another entry: %+v", c.name, entry)
+		}
+		if !ok && entry != (wgEntry{}) {
+			t.Errorf("%s: refused, and still handed back an entry", c.name)
+		}
+	}
+}
+
+func TestProductCodesAreComparedWithoutRegardToCase(t *testing.T) {
+	lower := strings.ToLower(wgTestCode)
+	if !sameProductCode(wgTestCode, wgTestCode) || !sameProductCode(wgTestCode, lower) || !sameProductCode(lower, wgTestCode) {
+		t.Errorf("the same product code in another case was called different")
+	}
+	different := [][2]string{
+		{wgTestCode, "{0B0A2B5C-6F1E-4D8A-9C3B-1234567890AC}"},
+		{wgTestCode, ""},
+		{"", ""},
+		{"WireGuard", "wireguard"},
+		{wgTestCode, wgTestCode + " "},
+		{wgTestCode + "\n", wgTestCode + "\n"},
+	}
+	for _, d := range different {
+		if sameProductCode(d[0], d[1]) {
+			t.Errorf("called the same: %q and %q", d[0], d[1])
+		}
+	}
+}
+
+// Two values that could not be read are both empty. They are not a match.
+func TestAnEmptyValueNeverMatchesAnEmptyValue(t *testing.T) {
+	cases := map[string]func(f *wgFacts){
+		"both install sources empty": func(f *wgFacts) { f.Marker.InstallSource, f.EntryInstallSource = "", "" },
+		"both install dates empty":   func(f *wgFacts) { f.Marker.InstallDate, f.EntryInstallDate = "", "" },
+		"all four empty": func(f *wgFacts) {
+			f.Marker.InstallSource, f.EntryInstallSource, f.Marker.InstallDate, f.EntryInstallDate = "", "", "", ""
+		},
+		"the marker's install source empty": func(f *wgFacts) { f.Marker.InstallSource = "" },
+		"the marker's install date empty":   func(f *wgFacts) { f.Marker.InstallDate = "" },
+		"the entry's install source empty":  func(f *wgFacts) { f.EntryInstallSource = "" },
+		"the entry's install date empty":    func(f *wgFacts) { f.EntryInstallDate = "" },
+	}
+	for name, change := range cases {
+		f := wgRemovableFacts()
+		change(&f)
+		// Kept, not dropped: an unread value is a failed read, and a later run can read it.
+		if action, reason := decideWireGuardRemoval(f); action != wgLeave || reason != wgReasonCouldNotCheck {
+			t.Errorf("%s: action %d %q", name, action, reason)
 		}
 	}
 }

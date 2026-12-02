@@ -371,6 +371,49 @@ func guidOK(v string) bool {
 	return guidShape.MatchString(v)
 }
 
+// wgEntry is one Uninstall entry Windows holds for WireGuard's own installer.
+type wgEntry struct {
+	Code          string // the subkey's name, which for an MSI product is its product code
+	InstallSource string
+	InstallDate   string
+	View32        bool // found in the 32-bit view of the registry
+}
+
+// theWireGuardEntryOf returns the entry when there is exactly one, it is in the 64-bit view
+// (the installer this build names is the x64 one) and its name is a product code. Zero, two,
+// or anything odd is "no unambiguous entry".
+func theWireGuardEntryOf(entries []wgEntry) (wgEntry, bool) {
+	if len(entries) != 1 || entries[0].View32 || !guidOK(entries[0].Code) {
+		return wgEntry{}, false
+	}
+	return entries[0], true
+}
+
+// wgMarkerEntry says whether our install may be written down as ours, and from which entry.
+// before is what Windows listed before we ran the installer, after is what it lists now.
+//
+// Nothing before: wireguard.exe being absent is how a run decides the PC has no WireGuard,
+// but Windows may still hold an entry for one (a broken install, a folder deleted by hand),
+// and installing over that repairs or upgrades THEIR product. Exactly one after. And that
+// one must say where and when it was installed: those two values are how a later run tells
+// this install from another, and two empty values would "match" any other two empty values.
+func wgMarkerEntry(before, after []wgEntry) (wgEntry, bool) {
+	if len(before) != 0 {
+		return wgEntry{}, false
+	}
+	entry, ok := theWireGuardEntryOf(after)
+	if !ok || entry.InstallSource == "" || entry.InstallDate == "" {
+		return wgEntry{}, false
+	}
+	return entry, true
+}
+
+// sameProductCode: both are product codes and they are the same one. The registry does not
+// care about the case of a key name, so neither does this.
+func sameProductCode(a, b string) bool {
+	return guidOK(a) && guidOK(b) && strings.EqualFold(a, b)
+}
+
 // wgMarker is what this tool wrote down after its own install of WireGuard succeeded. It
 // outlives the session: it is the only evidence that the WireGuard on this PC is ours.
 type wgMarker struct {
@@ -461,8 +504,20 @@ func decideWireGuardRemoval(f wgFacts) (wgAction, string) {
 		return wgLeave, wgReasonCouldNotCheck
 	}
 	// A marker whose product code is not a product code is not evidence of anything.
-	if !guidOK(f.Marker.ProductCode) || !f.EntryPresent ||
-		f.EntryInstallSource != f.Marker.InstallSource ||
+	if !guidOK(f.Marker.ProductCode) || !f.EntryPresent {
+		return wgLeaveAndDropMarker, wgReasonReinstalled
+	}
+	// EMPTY DOES NOT EQUAL EMPTY. A value that could not be read comes back empty, on either
+	// side, and two unread values must never count as a match. It is "could not check" and
+	// the marker is KEPT: we never write a marker with an empty value, so an empty one here
+	// is a failed read, and dropping the marker over a failed read would strand our own
+	// WireGuard on the PC for good. Keeping it cannot lead to a removal, because a later run
+	// has to pass this same line with real values, and the marker still expires in a week.
+	if f.Marker.InstallSource == "" || f.Marker.InstallDate == "" ||
+		f.EntryInstallSource == "" || f.EntryInstallDate == "" {
+		return wgLeave, wgReasonCouldNotCheck
+	}
+	if f.EntryInstallSource != f.Marker.InstallSource ||
 		f.EntryInstallDate != f.Marker.InstallDate ||
 		f.Marker.FolderCreated.IsZero() || !f.FolderCreated.Equal(f.Marker.FolderCreated) {
 		return wgLeaveAndDropMarker, wgReasonReinstalled
@@ -522,48 +577,70 @@ type wgOutcome struct {
 	Reason     string // see the wgReason constants
 }
 
-// closingText is the last thing the customer reads, and whether the window stays open so
-// that they can read it.
+// How long the closing sentence stays on screen before the window closes itself. The window
+// always closes: a technician can end a session with nobody at the PC, and a window left open
+// there holds the single-instance mutex and blocks the next session.
+const (
+	closeAfterClean = 10 // everything of ours is gone
+	closeAfterLeft  = 30 // something stayed, or the teardown is not complete
+)
+
+// closingText is the last thing the customer reads, and how many seconds they get to read it.
 //
 // "Everything has been removed" is said only when it is true. finished is false when setup
 // was still running when we gave up waiting for it. oursLeft is true when the WireGuard that
-// stays is one this tool installed; a WireGuard that was the customer's all along is not
-// news, so the window closes as it always has.
-func closingText(o wgOutcome, finished, oursLeft bool) (detail string, stay bool) {
-	const closeIt = " You can close this window."
-	if !finished {
-		return "Remote access is closed. Part of the setup was still running, so the rest is\n" +
-			"removed the next time this tool is opened." + closeIt, true
-	}
+// stays is one this tool installed.
+//
+// Whenever WireGuard stays, the last sentence is about our tunnel: that no connection of
+// ours remains, ONLY when the tunnel is verifiably gone, and otherwise that it is not gone
+// yet and that starting the tool again finishes the job (cleanup retries removeTunnel).
+func closingText(o wgOutcome, finished, oursLeft bool) (detail string, seconds int) {
+	const again = "Start this tool again to finish the cleanup."
+	tail := "No connection of ours remains on this PC."
 	if !o.TunnelGone {
-		left := ""
-		if o.Installed {
-			left = " WireGuard was left installed."
-		}
-		return "The support connection is closed, but Windows has not finished removing its\n" +
-			"tunnel entry yet." + left + closeIt, true
+		tail = "Our tunnel entry could not be removed yet. " + again
 	}
-	if o.Removed {
-		return "Everything has been removed, including WireGuard, which this tool had installed.\n" +
-			"You can close this window.", false
+	switch {
+	case !finished:
+		return "Remote access is closed, but part of the setup was still running.\n" + again, closeAfterLeft
+	case o.Reason == wgReasonNotElevated:
+		return "This window was not started as administrator, so nothing could be removed.\n" +
+			"Start this tool again as administrator to finish the cleanup.", closeAfterLeft
+	case o.Removed && o.TunnelGone:
+		return "Everything has been removed, including WireGuard, which this tool had installed.", closeAfterClean
+	case !o.Installed && o.TunnelGone:
+		return "Everything has been removed.", closeAfterClean
+	case !o.Installed:
+		return "Screen sharing has been removed.\n" + tail, closeAfterLeft
+	case !oursLeft && o.TunnelGone:
+		// A WireGuard that was the customer's all along. Nothing of ours stayed.
+		return "Everything this tool added has been removed. WireGuard was already on this PC.\n" + tail, closeAfterClean
+	case !oursLeft:
+		return "WireGuard was already on this PC and was left as it was.\n" + tail, closeAfterLeft
 	}
-	if !o.Installed {
-		return "Everything has been removed." + closeIt, false
-	}
-	if !oursLeft {
-		return "Everything this tool added has been removed. WireGuard was already on this PC\n" +
-			"and was left as it was." + closeIt, false
-	}
-	why := "Windows was busy and it could not be removed now"
+	body := "WireGuard was left installed because Windows was busy and it could not be removed now."
 	switch o.Reason {
 	case wgReasonInUse:
-		why = "something else on this PC uses it"
+		body = "WireGuard was left installed because something else on this PC uses it."
 	case wgReasonMarkerExpired, wgReasonReinstalled:
-		why = "it was already on this PC"
+		body = "WireGuard was left installed because it was already on this PC."
 	case wgReasonNotOurs:
-		why = "this tool could not confirm that nothing else needs it"
+		body = "WireGuard was left installed: ProxyLink could not confirm that it is safe to remove."
+	case wgReasonCouldNotCheck:
+		body = "ProxyLink could not confirm that nothing else uses WireGuard, so it was left installed."
+	case wgReasonAlreadyGone:
+		body = "Windows no longer lists WireGuard as installed, so its files were left where they are."
+	case wgReasonOurTunnel:
+		body = "WireGuard was left installed."
 	}
-	return "Screen sharing and the support connection have been removed.\n" +
-		"WireGuard was left installed because " + why + ".\n" +
-		"It holds no connection of ours." + closeIt, true
+	return body + "\n" + tail, closeAfterLeft
+}
+
+// closingCountdown adds the line that says when the window closes.
+func closingCountdown(detail string, seconds int) string {
+	unit := "seconds"
+	if seconds == 1 {
+		unit = "second"
+	}
+	return fmt.Sprintf("%s\nThis window closes in %d %s.", detail, seconds, unit)
 }

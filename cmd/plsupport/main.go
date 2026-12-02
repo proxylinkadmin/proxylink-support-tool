@@ -163,6 +163,10 @@ type appState struct {
 
 	cleaning  bool
 	cleanedUp bool
+	// Recovery of an interrupted session is running. It holds `cleaning` for its whole
+	// length, so a close waits for it; closeAfterRecovery remembers that a close was asked for.
+	recovering         bool
+	closeAfterRecovery bool
 	// What the teardown found, kept so a second call to cleanup answers the same.
 	result cleanupResult
 
@@ -301,6 +305,10 @@ func runGUI() {
 	mw.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
 		st.mu.Lock()
 		cleaning, done := st.cleaning, st.cleanedUp
+		waitForRecovery := cleaning && st.recovering
+		if waitForRecovery {
+			st.closeAfterRecovery = true
+		}
 		if !cleaning && !done {
 			st.cleaning = true
 		}
@@ -308,6 +316,11 @@ func runGUI() {
 
 		if cleaning {
 			*canceled = true // teardown in progress: it decides when we close, not the poll
+			if waitForRecovery {
+				// A close during recovery used to start cleanup beside it, delete the state
+				// file under it and exit with the PC half put back.
+				setStatus("Finishing an interrupted session...", "This window closes as soon as that is done.")
+			}
 			return
 		}
 		if done {
@@ -326,19 +339,23 @@ func runGUI() {
 		setStatus("Ending session, cleaning up...", "Removing screen sharing and the secure tunnel. This can take a minute or two.")
 		go func() {
 			res := cleanup(st)
-			mw.Synchronize(func() {
-				// "Everything has been removed" only when it is true. See closingText.
-				detail, stay := closingText(res.wg, res.finished, res.oursLeft)
-				statusLabel.SetText("Support session ended.")
-				detailLabel.SetText(detail)
-				// The window used to close in the same instant the last line was written, so
-				// nobody ever read it. That is still right when there is nothing to tell. When
-				// something of ours stays on this PC the window stays too, with the reason,
-				// and the next close goes straight through (cleanedUp is set).
-				if !stay {
-					mw.Close()
-				}
-			})
+			// "Everything has been removed" only when it is true. See closingText.
+			//
+			// The window used to close in the same instant the last line was written, so
+			// nobody ever read it. Now the line is shown and the window closes by itself a
+			// little later, always: it must never sit open on a PC nobody is at. Closing it by
+			// hand before then goes straight through (cleanedUp is set). Nothing else closes
+			// it: the poll and a late runFlow both stand down once cleanup has run.
+			detail, seconds := closingText(res.wg, res.finished, res.oursLeft)
+			for n := seconds; n > 0; n-- {
+				text := closingCountdown(detail, n)
+				mw.Synchronize(func() {
+					statusLabel.SetText("Support session ended.")
+					detailLabel.SetText(text)
+				})
+				time.Sleep(1 * time.Second)
+			}
+			mw.Synchronize(func() { mw.Close() })
 		}()
 	})
 
@@ -354,11 +371,24 @@ func runGUI() {
 	// elevated launch still finds it and finishes the job properly.
 	if (fileExists(statePath) || fileExists(legacyStatePath)) && isAdmin() {
 		connectBtn.SetEnabled(false)
+		// Recovery owns the machine exactly as a teardown does, so it holds the same flag:
+		// Connect is refused and a close waits (see the Closing handler) until it is done.
+		st.mu.Lock()
+		st.cleaning, st.recovering = true, true
+		st.mu.Unlock()
 		setStatus("Finishing an interrupted session...", "The last support session did not close properly. Putting this PC back as it was.")
 		go func() {
 			recoverPreviousSession()
 			mw.Synchronize(func() {
-				connectBtn.SetEnabled(true)
+				st.mu.Lock()
+				st.cleaning, st.recovering = false, false
+				closeNow := st.closeAfterRecovery
+				st.mu.Unlock()
+				if closeNow {
+					mw.Close() // the close that was asked for during recovery, now through the normal path
+					return
+				}
+				enableControls()
 				setStatus("", "You can close this window at any time to end support.")
 				if preCode != "" {
 					connectBtn.SetFocus()
@@ -406,11 +436,8 @@ func onConnect() {
 	go func() {
 		who, err := apiWho(st.server, code)
 		if err != nil {
-			mw.Synchronize(func() {
-				setStatus("Could not check this code: "+err.Error(), "Nothing has been changed on this computer. Check the code with your technician and try again.")
-				codeEdit.SetEnabled(true)
-				connectBtn.SetEnabled(true)
-			})
+			setFlowStatus("Could not check this code: "+err.Error(), "Nothing has been changed on this computer. Check the code with your technician and try again.")
+			mw.Synchronize(enableControls)
 			return
 		}
 		mw.Synchronize(func() {
@@ -420,9 +447,8 @@ func onConnect() {
 				return
 			}
 			if !confirmTechnician(who) {
-				setStatus("Cancelled. Nothing was changed on this computer.", "If you did not expect this, tell your IT provider.")
-				codeEdit.SetEnabled(true)
-				connectBtn.SetEnabled(true)
+				setFlowStatus("Cancelled. Nothing was changed on this computer.", "If you did not expect this, tell your IT provider.")
+				enableControls()
 				return
 			}
 			if st.isCleaning() {
@@ -505,13 +531,46 @@ func setStatus(msg, detail string) {
 	})
 }
 
+// setFlowStatus is setStatus for everything a session says while it is being set up or is
+// running. Once teardown has started or finished it says nothing: a setup step that ends
+// late must not write "Installing..." over "Remote access is closed". The test is made on
+// the UI thread, where the Closing handler sets the flag, so the two cannot cross.
+func setFlowStatus(msg, detail string) {
+	if mw == nil {
+		return
+	}
+	mw.Synchronize(func() {
+		if st.isCleaning() {
+			return
+		}
+		if statusLabel != nil {
+			statusLabel.SetText(msg)
+		}
+		if detail != "" && detailLabel != nil {
+			detailLabel.SetText(detail)
+		}
+	})
+}
+
+// enableControls gives the code field and Connect back, unless teardown has started or
+// finished. UI thread only.
+//
+// ONCE CLEANUP HAS RUN, CONNECT IS GONE FOR THE LIFE OF THE PROCESS. cleanup is idempotent
+// by returning early the second time, so a session started after it would end with no
+// teardown at all: no /end to the server, the tunnel and the VNC server left running behind
+// a window that has closed. Everything that used to re-enable the button comes through here.
+func enableControls() {
+	if st.isCleaning() {
+		return
+	}
+	codeEdit.SetEnabled(true)
+	connectBtn.SetEnabled(true)
+}
+
 func fail(msg string) {
-	setStatus("Could not connect: "+msg, "Close this window and try again, or contact your technician.")
+	setFlowStatus("Could not connect: "+msg, "Close this window and try again, or contact your technician.")
 	if mw != nil {
-		mw.Synchronize(func() {
-			codeEdit.SetEnabled(true)
-			connectBtn.SetEnabled(true)
-		})
+		mw.Synchronize(enableControls)
 	}
 }
 
@@ -519,6 +578,16 @@ func fail(msg string) {
 
 func runFlow(s *appState) {
 	defer s.flow.Done()
+
+	// Asked at every stage boundary below. Once teardown has started (the window was closed)
+	// or has already finished (it gave up waiting for a step of ours that ran long), this run
+	// stops where it is: it says nothing, it re-enables nothing, and above all it does not go
+	// on to bring up the tunnel and the VNC server behind a window that says remote access
+	// is closed. What it had already changed is undone by cleanup, or by the next launch.
+	stopped := s.isCleaning
+	if stopped() {
+		return
+	}
 
 	if err := prepareWorkDir(); err != nil {
 		fail("could not prepare a private working folder")
@@ -550,14 +619,17 @@ func runFlow(s *appState) {
 	// can still be undone correctly by the next launch. See recoverPreviousSession.
 	writeState(s)
 
-	setStatus("Generating secure keys...", "")
+	if stopped() {
+		return
+	}
+	setFlowStatus("Generating secure keys...", "")
 	privKey, pubKey, err := generateWireGuardKeypair()
 	if err != nil {
 		fail(err.Error())
 		return
 	}
 
-	setStatus("Registering with ProxyLink...", "")
+	setFlowStatus("Registering with ProxyLink...", "")
 	reg, err := apiRegister(s.server, s.code, pubKey)
 	if err != nil {
 		fail(err.Error())
@@ -566,6 +638,9 @@ func runFlow(s *appState) {
 	// Every field of the answer is checked here, before the first change to this machine.
 	// From this line on the tunnel's peer, endpoint and route and the firewall rule's remote
 	// address come from srv, which is compiled in, and never from the answer. See trust.go.
+	if stopped() {
+		return
+	}
 	srv, err := validateRegister(reg)
 	if err != nil {
 		fail(err.Error())
@@ -575,8 +650,11 @@ func runFlow(s *appState) {
 	s.sessionLife = sessionLifeFrom(reg)
 	s.mu.Unlock()
 
+	if stopped() {
+		return
+	}
 	if !s.wgWasInstalled {
-		setStatus("Installing the secure tunnel (one-time, about 3 MB)...", "")
+		setFlowStatus("Installing the secure tunnel (one-time, about 3 MB)...", "")
 		if err := downloadAndInstallWireGuard(); err != nil {
 			if err == errArmNeedsWireGuard {
 				fail(err.Error())
@@ -587,6 +665,9 @@ func runFlow(s *appState) {
 		}
 	}
 
+	if stopped() {
+		return
+	}
 	// Set BEFORE the machine is modified, not after. A failure part-way through leaves
 	// real changes behind, and a flag set only on success tells cleanup there is nothing to
 	// undo, which is how a half-finished session used to become permanent damage.
@@ -600,19 +681,28 @@ func runFlow(s *appState) {
 	}
 	lockDownPath(confPath, false)
 
-	setStatus("Starting the secure tunnel...", "")
+	if stopped() {
+		return
+	}
+	setFlowStatus("Starting the secure tunnel...", "")
 	svc := `WireGuardTunnel$` + tunnelName
 	runPowerShell(fmt.Sprintf(`Stop-Service -Name '%s' -Force -ErrorAction SilentlyContinue`, svc))
 	time.Sleep(500 * time.Millisecond)
 	runHidden(wireguardPath, "/uninstalltunnelservice", tunnelName)
 	time.Sleep(2 * time.Second)
+	if stopped() {
+		return
+	}
 	if out, err := runHidden(wireguardPath, "/installtunnelservice", confPath); err != nil {
 		fail(fmt.Sprintf("tunnel did not start: %v %s", err, out))
 		return
 	}
 	time.Sleep(2 * time.Second)
 
-	setStatus("Preparing screen sharing...", "")
+	if stopped() {
+		return
+	}
+	setFlowStatus("Preparing screen sharing...", "")
 	// Detected ONCE, here, because it is needed twice: the ini below must know whether to
 	// enable multi-monitor capture, and ready() reports the layout to the technician.
 	// detectMonitors uses syscall.NewCallback, which cannot be freed, so calling it twice
@@ -628,16 +718,25 @@ func runFlow(s *appState) {
 	// Moving one and forgetting another drops the connection at the firewall, which surfaces
 	// as a timeout and reads as "ask them to open the tool again": confidently wrong, and
 	// pointing away from the real cause.
+	if stopped() {
+		return
+	}
 	addVncFirewallRule(s, firewallRemote(srv), vncPort)
 
-	setStatus("Notifying your technician...", "")
+	if stopped() {
+		return
+	}
+	setFlowStatus("Notifying your technician...", "")
 	// Reported once, here, with the rest of what the technician needs to connect (#242).
 	if err := apiReady(s.server, s.code, vncPort, monitors); err != nil {
 		fail("could not notify technician")
 		return
 	}
 
-	setStatus("Ready. Waiting for your technician to connect...", "Keep this window open. You'll see here the moment they connect.")
+	if stopped() {
+		return
+	}
+	setFlowStatus("Ready. Waiting for your technician to connect...", "Keep this window open. You'll see here the moment they connect.")
 
 	go pollUntilEnded(s)
 }
@@ -668,6 +767,10 @@ func pollUntilEnded(s *appState) {
 			break
 		}
 		status, viewer, err := apiStatus(s.server, s.code)
+		// Again, after the request: a teardown can start and finish while it is in flight.
+		if s.isCleaning() {
+			return
+		}
 		if err != nil {
 			continue
 		}
@@ -677,13 +780,21 @@ func pollUntilEnded(s *appState) {
 		if viewer != lastViewer {
 			lastViewer = viewer
 			if viewer == "connected" {
-				setStatus("Your technician is now connected.", "They can see your screen. Keep this window open until support is complete.")
+				setFlowStatus("Your technician is now connected.", "They can see your screen. Keep this window open until support is complete.")
 			} else {
-				setStatus("Waiting for your technician to connect...", "Keep this window open. You'll see here the moment they connect.")
+				setFlowStatus("Waiting for your technician to connect...", "Keep this window open. You'll see here the moment they connect.")
 			}
 		}
 	}
-	mw.Synchronize(func() { mw.Close() }) // triggers cleanup via Closing handler
+	// Triggers cleanup via the Closing handler. Not when a teardown has started or finished in
+	// the meantime: a Close after cleanup goes straight through, and it used to cut the
+	// closing sentence short. From then on the closing timer owns the window.
+	mw.Synchronize(func() {
+		if s.isCleaning() {
+			return
+		}
+		mw.Close()
+	})
 }
 
 // sessionLifeFrom turns the server's absolute expiry into how much longer the session has
@@ -804,7 +915,7 @@ func setupUltraVnc(passwdIni string, s *appState, multiMonitor bool) (int, error
 	if !preexisting {
 		// Record the firewall as we found it, before the installer adds anything to it.
 		snapshotFirewallRules()
-		setStatus("Downloading screen sharing (~5 MB)...", "")
+		setFlowStatus("Downloading screen sharing (~5 MB)...", "")
 		if err := download(manifest.UltraVNC.URL, vncSetupPath); err != nil {
 			return 0, fmt.Errorf("download: %w", err)
 		}
@@ -814,7 +925,7 @@ func setupUltraVnc(passwdIni string, s *appState, multiMonitor bool) (int, error
 			os.Remove(vncSetupPath)
 			return 0, err
 		}
-		setStatus("Installing screen sharing...", "")
+		setFlowStatus("Installing screen sharing...", "")
 		// uvnc-bvba ships an Inno Setup installer.
 		if out, err := runHiddenFor(5*time.Minute, vncSetupPath, "/verysilent", "/suppressmsgboxes", "/norestart"); err != nil {
 			return 0, fmt.Errorf("install: %v %s", err, out)
@@ -861,11 +972,11 @@ func setupUltraVnc(passwdIni string, s *appState, multiMonitor bool) (int, error
 	// first person to see it in the wild read as "5901 was occupied". A status line that has
 	// to be decoded is worse than no status line.
 	if defaultBusy {
-		setStatus(
+		setFlowStatus(
 			fmt.Sprintf("Port 5900 is already in use on this PC, so screen sharing will use port %d instead...", vncPort),
 			"Another screen-sharing program is running here. It is being left exactly as it is.")
 	} else if vncPort != 5900 {
-		setStatus(fmt.Sprintf("Setting up screen sharing on port %d...", vncPort), "")
+		setFlowStatus(fmt.Sprintf("Setting up screen sharing on port %d...", vncPort), "")
 	}
 
 	ini := "[ultravnc]\r\n" +
@@ -1242,7 +1353,10 @@ func cleanup(s *appState) cleanupResult {
 	}
 	removeVncFirewallRule()
 
-	if wgTouched {
+	// Also when this run never touched the tunnel but one of ours is still there: a tunnel
+	// that outlived the wait at the end of an earlier session is removed at the next close.
+	// removeTunnel only ever touches the name plsupport.
+	if wgTouched || !ourTunnelGone(0) {
 		removeTunnel()
 	}
 
@@ -1484,10 +1598,8 @@ func downloadAndInstallWireGuard() error {
 		!wireGuardInstallable(native) {
 		return errArmNeedsWireGuard
 	}
-	// Asked BEFORE the install. wireguard.exe being absent is how this run decided the PC
-	// has no WireGuard, but Windows may still hold an entry for one (a broken install, a
-	// folder somebody deleted by hand). Installing over that repairs or upgrades THEIR
-	// product, and it must never be written down as ours.
+	// Asked BEFORE the install, for wgMarkerEntry: a WireGuard that Windows already listed
+	// is never written down as ours.
 	before, beforeErr := findWireGuardEntries()
 	tmp := filepath.Join(workDir, "wireguard.msi")
 	defer os.Remove(tmp)
@@ -1514,8 +1626,8 @@ func downloadAndInstallWireGuard() error {
 			// Only here: our own msiexec answered that it installed, and the program is on
 			// disk. An install that timed out or failed writes no marker, and without a
 			// marker nothing is ever removed.
-			if beforeErr == nil && len(before) == 0 {
-				writeWireGuardMarker()
+			if beforeErr == nil {
+				writeWireGuardMarker(before)
 			}
 			return nil
 		}
