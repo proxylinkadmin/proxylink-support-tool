@@ -33,6 +33,28 @@ UltraVNC if it was the one that installed it, and tears down the WireGuard tunne
 copy of the tunnel config Windows keeps for itself. **It installs no service or scheduled task;
 nothing is left running or auto-starting afterwards.**
 
+## What it leaves behind
+
+**WireGuard is removed again when this tool installed it and nothing else on the PC uses it.**
+Otherwise it stays, with no connection of ours in it.
+
+The tool writes down that it installed WireGuard (a registry key of its own,
+`HKLM\SOFTWARE\ProxyLinkSupport`, with the product code, install date and source Windows
+recorded), and at the end of the session it uninstalls WireGuard only if all of this is true:
+that record exists and is less than seven days old, Windows still lists the very same install,
+our own tunnel is verifiably gone, and there is no other tunnel, no saved tunnel configuration,
+no WireGuard manager service, no WireGuard policy setting and no ProxyLink deployment on the PC.
+If any of those cannot be checked, or Windows is busy with another installation, WireGuard is
+left where it is and the window says so. A WireGuard that was on the PC before the session is
+never uninstalled.
+
+The record is deleted together with WireGuard. It is also deleted, and WireGuard is yours from
+then on, as soon as something else uses WireGuard or the record is a week old. It outlives a
+session only when Windows was too busy to uninstall; the tool then tries again the next time
+it is opened and closed.
+
+Only one copy of the tool runs on a PC at a time; a second one says so and exits.
+
 If a session is interrupted, by the window being killed, a power cut, or someone simply shutting
 the lid, the next launch notices and finishes the teardown before anything else can happen.
 There is also a manual recovery mode, `plsupport.exe -cleanup CODE`, which cuts remote access

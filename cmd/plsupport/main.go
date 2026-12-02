@@ -60,7 +60,7 @@ const (
 	// What is downloaded and run, and which server the tunnel may reach, is in trust.go
 	// (manifest), with the checks that guard it.
 
-	tunnelName       = "plsupport"
+	// tunnelName, the one tunnel this tool creates, is in trust.go.
 	defaultUvncSvc   = "uvnc_service"
 	firewallRuleName = "ProxyLink VNC"
 
@@ -163,6 +163,8 @@ type appState struct {
 
 	cleaning  bool
 	cleanedUp bool
+	// What the teardown found, kept so a second call to cleanup answers the same.
+	result cleanupResult
 
 	// Held for the whole of runFlow so that closing the window mid-install waits for the
 	// install to finish rather than tearing down underneath it.
@@ -208,6 +210,19 @@ var (
 )
 
 func runGUI() {
+	// ONE COPY AT A TIME. A second copy started in the middle of a session used to find
+	// session.json, take it for a session that had died, and run recovery against the live
+	// one: stop its VNC server, remove its tunnel. Now recovery can also uninstall WireGuard,
+	// so a second copy does nothing at all.
+	//
+	// Not taken on the -cleanup path: that is the way out when this window is stuck, and it
+	// must work while the stuck copy still holds the mutex.
+	if !takeSingleInstance() {
+		walk.MsgBox(nil, "ProxyLink Support", "ProxyLink Support is already running on this PC.",
+			walk.MsgBoxOK|walk.MsgBoxIconInformation)
+		return
+	}
+
 	// A code passed as an argument pre-fills the field (for future URL-embedded codes).
 	preCode := ""
 	for _, a := range os.Args[1:] {
@@ -271,9 +286,10 @@ func runGUI() {
 		win.SetWindowTheme(win.HWND(codeEdit.Handle()), empty, empty)
 	}
 
-	// Closing the window ends the session. Cleanup (stop VNC, uninstall, drop the tunnel) takes
-	// a few seconds, so it runs on a background goroutine with a visible status: cancel the
-	// first close, clean up, then close for real when it finishes, keeping the window responsive.
+	// Closing the window ends the session. Cleanup (stop VNC, uninstall, drop the tunnel, and
+	// uninstall WireGuard when it was ours) takes from a few seconds to a couple of minutes, so
+	// it runs on a background goroutine with a visible status: cancel the first close, clean
+	// up, then close for real when it finishes, keeping the window responsive.
 	//
 	// ORDER MATTERS AND IS NOT COSMETIC. `cleaning` must be tested BEFORE `cleanedUp`.
 	// cleanup() begins by telling the server the session has ended; the status poll sees
@@ -307,12 +323,21 @@ func runGUI() {
 		// change exists to prevent.
 		codeEdit.SetEnabled(false)
 		connectBtn.SetEnabled(false)
-		setStatus("Ending session, cleaning up...", "Removing screen sharing and the secure tunnel. This takes a few seconds.")
+		setStatus("Ending session, cleaning up...", "Removing screen sharing and the secure tunnel. This can take a minute or two.")
 		go func() {
-			cleanup(st)
+			res := cleanup(st)
 			mw.Synchronize(func() {
-				setStatus("Support session ended.", "Everything has been removed. You can close this window.")
-				mw.Close()
+				// "Everything has been removed" only when it is true. See closingText.
+				detail, stay := closingText(res.wg, res.finished, res.oursLeft)
+				statusLabel.SetText("Support session ended.")
+				detailLabel.SetText(detail)
+				// The window used to close in the same instant the last line was written, so
+				// nobody ever read it. That is still right when there is nothing to tell. When
+				// something of ours stays on this PC the window stays too, with the reason,
+				// and the next close goes straight through (cleanedUp is set).
+				if !stay {
+					mw.Close()
+				}
 			})
 		}()
 	})
@@ -510,6 +535,12 @@ func runFlow(s *appState) {
 	if !s.probed {
 		s.vncWasInstalled = uvncInstalled()
 		s.wgWasInstalled = fileExists(wireguardPath)
+		// A marker that says "we installed WireGuard" on a PC that has no WireGuard is about
+		// an install somebody has since removed. It must not survive to vouch for the next
+		// WireGuard that appears here.
+		if !s.wgWasInstalled {
+			deleteWireGuardMarker()
+		}
 		s.uvncDir = uvncDir()
 		s.uvncService = uvncServiceName(s.uvncDir)
 		s.probed = true
@@ -1170,12 +1201,19 @@ func removeVncFirewallRule() {
 
 // ── cleanup ──────────────────────────────────────────────────────────────────────
 
+// cleanupResult is what the teardown can truthfully tell the customer.
+type cleanupResult struct {
+	finished bool      // setup was not still running underneath us
+	wg       wgOutcome // what happened to WireGuard
+	oursLeft bool      // a WireGuard this tool installed is still on the PC
+}
+
 // cleanup tears down what THIS run set up, respecting pre-existing installs. Idempotent.
-func cleanup(s *appState) {
+func cleanup(s *appState) cleanupResult {
 	s.mu.Lock()
 	if s.cleanedUp {
-		s.mu.Unlock()
-		return
+		defer s.mu.Unlock()
+		return s.result
 	}
 	s.cleaning = true
 	s.mu.Unlock()
@@ -1196,6 +1234,7 @@ func cleanup(s *appState) {
 
 	s.mu.Lock()
 	vncTouched, wgTouched := s.vncTouched, s.wgTouched
+	installedThisRun := s.probed && !s.wgWasInstalled
 	s.mu.Unlock()
 
 	if vncTouched {
@@ -1207,29 +1246,64 @@ func cleanup(s *appState) {
 		removeTunnel()
 	}
 
-	// Last, so that a crash anywhere above leaves the marker behind and the next launch
-	// finishes the job. If setup was still running when we gave up waiting for it, the
-	// marker STAYS: we cannot say this machine is clean, and the next launch must be able
-	// to finish what we could not.
+	// After everything a session changes, so that a crash anywhere above leaves the state
+	// file behind and the next launch finishes the job. If setup was still running when we
+	// gave up waiting for it, the state file STAYS: we cannot say this machine is clean, and
+	// the next launch must be able to finish what we could not.
+	res := cleanupResult{finished: flowFinished}
 	if flowFinished {
 		os.Remove(fwSnapshotPath)
 		os.Remove(statePath)
 		os.Remove(legacyStatePath)
+
+		// WireGuard itself, and ONLY AFTER the state file is gone. The uninstall can run for
+		// minutes, and a customer who ends the task in the middle of it must not leave
+		// session.json behind: recovery would then run removeUltraVnc a second time, which
+		// deletes any ini that has no .plbak beside it, and by then that ini is the
+		// customer's own, restored a moment ago. A kill during the uninstall leaves only the
+		// registry marker, and the marker alone never starts a recovery.
+		//
+		// Not conditional on wgTouched. An install of ours that an earlier run could not
+		// remove (Windows was busy) is found here through its marker and nothing else.
+		res.wg = removeWireGuardIfOurs(func() {
+			setStatus("Ending session, cleaning up...", "Removing WireGuard, which this tool installed. This can take a minute or two.")
+		})
+		// Our working folder, when nothing is left in it. Remove on a folder that still holds
+		// a file fails, which is the point.
+		os.Remove(workDir)
+	} else {
+		res.wg = wgOutcome{Installed: fileExists(wireguardPath), Reason: wgReasonSetupRunning}
 	}
+	res.oursLeft = res.wg.Installed && !res.wg.Removed && (res.wg.MarkerSeen || installedThisRun)
+
+	// TODO: tell the server what was left on the PC (WireGuard removed, left, and why), so
+	// the technician can see it. Not in this change: the server's /end runs its peer removal
+	// again on every POST, so a report needs an endpoint of its own first.
 
 	s.mu.Lock()
+	s.result = res
 	s.cleanedUp = true
 	s.cleaning = false
 	s.mu.Unlock()
+	return res
 }
 
 // removeTunnel drops the tunnel service AND the config it left behind. WireGuard keeps its
 // own encrypted copy under Data\Configurations; /uninstalltunnelservice does not remove it,
 // so every session used to add another permanent "plsupport" entry to the customer's
 // WireGuard UI. Our Windows uninstall script has always deleted these explicitly.
+//
+// It waits for the service to really be gone, up to ten seconds, where it used to sleep for
+// one: the copies below are deleted after the service has let go of them, and whether
+// WireGuard may be uninstalled afterwards depends on this having worked (ourTunnelGone).
 func removeTunnel() {
 	runHidden(wireguardPath, "/uninstalltunnelservice", tunnelName)
-	time.Sleep(1 * time.Second)
+	for i := 0; i < 20; i++ {
+		time.Sleep(500 * time.Millisecond)
+		if gone, err := ourTunnelServiceGone(); err == nil && gone {
+			break
+		}
+	}
 	os.Remove(confPath)
 	os.Remove(legacyConfPath)
 	for _, p := range wgLeftovers {
@@ -1344,12 +1418,23 @@ func recoverPreviousSession() {
 	removeTunnel()
 	os.Remove(statePath)
 	os.Remove(legacyStatePath)
+	// After the state file, for the reason given in cleanup. A session of a build that wrote
+	// no marker has none, and then this does nothing.
+	removeWireGuardIfOurs(func() {
+		setStatus("Finishing an interrupted session...", "Removing WireGuard, which the last session installed. This can take a minute or two.")
+	})
+	os.Remove(workDir) // only when empty
 }
 
 // forceCleanup is the manual recovery path (-cleanup CODE): it cuts remote access by stopping
 // VNC and removing the tunnel + firewall rule. It does not uninstall UltraVNC, which may be the
 // customer's own. The tool installs no scheduled task or other persistence, so nothing is left
 // running or auto-starting on the machine after a session.
+//
+// It never uninstalls WireGuard either, and removeWireGuardIfOurs is deliberately not called
+// here: this path can be run on a machine we never touched, by hand, possibly while a session
+// is still open in another window. Its promise is "cut remote access", not "remove software".
+// A WireGuard of ours is removed by the next ordinary close of the tool, through its marker.
 func forceCleanup(server, code string) {
 	apiEnd(server, code)
 	removeVncFirewallRule()
@@ -1399,6 +1484,11 @@ func downloadAndInstallWireGuard() error {
 		!wireGuardInstallable(native) {
 		return errArmNeedsWireGuard
 	}
+	// Asked BEFORE the install. wireguard.exe being absent is how this run decided the PC
+	// has no WireGuard, but Windows may still hold an entry for one (a broken install, a
+	// folder somebody deleted by hand). Installing over that repairs or upgrades THEIR
+	// product, and it must never be written down as ours.
+	before, beforeErr := findWireGuardEntries()
 	tmp := filepath.Join(workDir, "wireguard.msi")
 	defer os.Remove(tmp)
 	if err := download(manifest.WireGuardMSI.URL, tmp); err != nil {
@@ -1421,6 +1511,12 @@ func downloadAndInstallWireGuard() error {
 	}
 	for i := 0; i < 30; i++ {
 		if fileExists(wireguardPath) {
+			// Only here: our own msiexec answered that it installed, and the program is on
+			// disk. An install that timed out or failed writes no marker, and without a
+			// marker nothing is ever removed.
+			if beforeErr == nil && len(before) == 0 {
+				writeWireGuardMarker()
+			}
 			return nil
 		}
 		time.Sleep(1 * time.Second)

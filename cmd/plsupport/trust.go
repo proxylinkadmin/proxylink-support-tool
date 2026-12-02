@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -339,4 +340,230 @@ const (
 // the x64 one, and WireGuard's installer refuses to run on an ARM PC.
 func wireGuardInstallable(nativeMachine uint16) bool {
 	return nativeMachine != machineARM64
+}
+
+// ── removing the WireGuard this tool installed ───────────────────────────────────
+//
+// Up to v10 WireGuard was never uninstalled: a PC that had none before a session kept it
+// afterwards. It is removed now, when and only when every sign on the machine says it is
+// still the copy this tool installed and nothing else has started to use it. Each rule below
+// that is unsure answers "leave". A WireGuard left behind is idle software; a WireGuard
+// removed from under somebody's own VPN is damage we would never hear about.
+
+// tunnelName is the one tunnel this tool creates. Here and not in main.go so the decision
+// below, which must tell our tunnel from everybody else's, can be tested on any machine.
+const tunnelName = "plsupport"
+
+const (
+	wgTunnelServicePrefix = `WireGuardTunnel$`
+	ourTunnelService      = wgTunnelServicePrefix + tunnelName
+)
+
+// After a week the WireGuard we installed is treated as the customer's, whatever else is
+// true. Somebody who saw it on the PC for that long may have come to rely on it being there.
+const wgMarkerLife = 7 * 24 * time.Hour
+
+// guidShape is a Windows Installer product code and nothing else. The value is handed to
+// msiexec as an argument, so nothing that is not exactly this shape may reach it.
+var guidShape = regexp.MustCompile(`^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$`)
+
+func guidOK(v string) bool {
+	return guidShape.MatchString(v)
+}
+
+// wgMarker is what this tool wrote down after its own install of WireGuard succeeded. It
+// outlives the session: it is the only evidence that the WireGuard on this PC is ours.
+type wgMarker struct {
+	Present       bool
+	ProductCode   string
+	InstallSource string
+	InstallDate   string
+	FolderCreated time.Time // creation time of the WireGuard folder when we installed
+	WrittenAt     time.Time
+}
+
+// wgFacts is everything the decision looks at. Gathered by thin wrappers in main.go; the
+// decision itself touches nothing.
+type wgFacts struct {
+	Marker wgMarker
+	Now    time.Time
+
+	ExeExists bool
+	// One of the questions below could not be asked (a registry read or the service list
+	// failed). "Could not ask" is never read as "nothing there".
+	ProbeFailed bool
+
+	// The Uninstall entry Windows holds for WireGuard right now, when there is exactly one
+	// and its product code is the marker's.
+	EntryPresent       bool
+	EntryInstallSource string
+	EntryInstallDate   string
+	FolderCreated      time.Time // creation time of the WireGuard folder now
+
+	ConfigEntries      []string // anything at all in Data\Configurations
+	TunnelServices     []string // every service named WireGuardTunnel$..., in any state
+	ManagerService     bool     // somebody opened the WireGuard window
+	PolicyKeyHasValues bool     // HKLM\SOFTWARE\WireGuard holds a setting
+	DeployMarker       bool     // a ProxyLink deployment lives on this PC
+	OurTunnelGone      bool     // our service and both copies of our config are verifiably gone
+}
+
+type wgAction int
+
+const (
+	wgLeave              wgAction = iota // leave WireGuard, keep the marker
+	wgLeaveAndDropMarker                 // leave WireGuard, and it is the customer's from now on
+	wgRemove
+)
+
+// Reasons. Short and stable: they choose the sentence the customer reads.
+const (
+	wgReasonNotOurs       = "not-ours"
+	wgReasonAlreadyGone   = "already-gone"
+	wgReasonMarkerExpired = "marker-expired"
+	wgReasonCouldNotCheck = "could-not-check"
+	wgReasonReinstalled   = "reinstalled-by-someone"
+	wgReasonOurTunnel     = "our-tunnel-still-there"
+	wgReasonInUse         = "in-use"
+	wgReasonRemove        = "ours-and-unused"
+
+	// What the uninstall itself can add.
+	wgReasonRemoved          = "removed"
+	wgReasonUninstallBusy    = "uninstall-busy"
+	wgReasonUninstallFailed  = "uninstall-failed"
+	wgReasonUninstallTimeout = "uninstall-timeout"
+	wgReasonNotElevated      = "not-elevated"
+	wgReasonSetupRunning     = "setup-still-running"
+)
+
+// decideWireGuardRemoval says whether the WireGuard on this PC may be uninstalled.
+//
+// THE ORDER IS THE RULE. The first three need nothing but the marker, the clock and one file,
+// so they are answered even when the rest could not be asked. "Somebody else installed it"
+// comes before anything about use, because a WireGuard that is not ours is not ours however
+// idle it looks. Our own tunnel still being there keeps the marker (a later run can finish);
+// every sign of somebody else's use drops it for good.
+func decideWireGuardRemoval(f wgFacts) (wgAction, string) {
+	if !f.Marker.Present {
+		return wgLeave, wgReasonNotOurs
+	}
+	if !f.ExeExists {
+		return wgLeaveAndDropMarker, wgReasonAlreadyGone
+	}
+	// A marker with no readable date, or one dated after now, is a marker whose age cannot
+	// be known (consumer PCs run with wrong clocks, and they get corrected). Unknown age is
+	// treated as too old.
+	age := f.Now.Sub(f.Marker.WrittenAt)
+	if f.Marker.WrittenAt.IsZero() || age < 0 || age > wgMarkerLife {
+		return wgLeaveAndDropMarker, wgReasonMarkerExpired
+	}
+	if f.ProbeFailed {
+		return wgLeave, wgReasonCouldNotCheck
+	}
+	// A marker whose product code is not a product code is not evidence of anything.
+	if !guidOK(f.Marker.ProductCode) || !f.EntryPresent ||
+		f.EntryInstallSource != f.Marker.InstallSource ||
+		f.EntryInstallDate != f.Marker.InstallDate ||
+		f.Marker.FolderCreated.IsZero() || !f.FolderCreated.Equal(f.Marker.FolderCreated) {
+		return wgLeaveAndDropMarker, wgReasonReinstalled
+	}
+	if !f.OurTunnelGone {
+		return wgLeave, wgReasonOurTunnel
+	}
+	for _, name := range f.TunnelServices {
+		if !strings.EqualFold(name, ourTunnelService) {
+			return wgLeaveAndDropMarker, wgReasonInUse
+		}
+	}
+	if len(f.ConfigEntries) > 0 || f.ManagerService || f.PolicyKeyHasValues || f.DeployMarker {
+		return wgLeaveAndDropMarker, wgReasonInUse
+	}
+	return wgRemove, wgReasonRemove
+}
+
+type wgUninstallResult int
+
+const (
+	wgUninstallKeep    wgUninstallResult = iota // nothing is known to have changed: keep the marker
+	wgUninstallRemoved                          // Windows no longer lists it: drop the marker
+	wgUninstallGone                             // Windows never knew the product: drop the marker, claim nothing
+)
+
+// wireGuardUninstallOutcome reads msiexec's answer to `/x {ProductCode}`.
+//
+// Success is believed only when the Uninstall entry is gone as well: an exit code is what
+// the installer says, the entry is what Windows holds. 3010 means removed with a restart
+// owed, and the program file may stay on disk until that restart, which is why the entry
+// and not the file is the proof. 1618 is another installation running at this moment.
+func wireGuardUninstallOutcome(exit int, timedOut, entryGone bool) (wgUninstallResult, string) {
+	if timedOut {
+		return wgUninstallKeep, wgReasonUninstallTimeout
+	}
+	switch exit {
+	case 0, 3010:
+		if entryGone {
+			return wgUninstallRemoved, wgReasonRemoved
+		}
+		return wgUninstallKeep, wgReasonUninstallFailed
+	case 1605:
+		return wgUninstallGone, wgReasonAlreadyGone
+	case 1618:
+		return wgUninstallKeep, wgReasonUninstallBusy
+	}
+	return wgUninstallKeep, wgReasonUninstallFailed
+}
+
+// wgOutcome is what the end of a session did about WireGuard, for the closing text.
+type wgOutcome struct {
+	Removed    bool   // we uninstalled it just now
+	Installed  bool   // wireguard.exe is on this PC as we leave
+	MarkerSeen bool   // our marker was there when we looked: this WireGuard was ours
+	TunnelGone bool   // our tunnel service and both copies of its config are gone
+	Reason     string // see the wgReason constants
+}
+
+// closingText is the last thing the customer reads, and whether the window stays open so
+// that they can read it.
+//
+// "Everything has been removed" is said only when it is true. finished is false when setup
+// was still running when we gave up waiting for it. oursLeft is true when the WireGuard that
+// stays is one this tool installed; a WireGuard that was the customer's all along is not
+// news, so the window closes as it always has.
+func closingText(o wgOutcome, finished, oursLeft bool) (detail string, stay bool) {
+	const closeIt = " You can close this window."
+	if !finished {
+		return "Remote access is closed. Part of the setup was still running, so the rest is\n" +
+			"removed the next time this tool is opened." + closeIt, true
+	}
+	if !o.TunnelGone {
+		left := ""
+		if o.Installed {
+			left = " WireGuard was left installed."
+		}
+		return "The support connection is closed, but Windows has not finished removing its\n" +
+			"tunnel entry yet." + left + closeIt, true
+	}
+	if o.Removed {
+		return "Everything has been removed, including WireGuard, which this tool had installed.\n" +
+			"You can close this window.", false
+	}
+	if !o.Installed {
+		return "Everything has been removed." + closeIt, false
+	}
+	if !oursLeft {
+		return "Everything this tool added has been removed. WireGuard was already on this PC\n" +
+			"and was left as it was." + closeIt, false
+	}
+	why := "Windows was busy and it could not be removed now"
+	switch o.Reason {
+	case wgReasonInUse:
+		why = "something else on this PC uses it"
+	case wgReasonMarkerExpired, wgReasonReinstalled:
+		why = "it was already on this PC"
+	case wgReasonNotOurs:
+		why = "this tool could not confirm that nothing else needs it"
+	}
+	return "Screen sharing and the support connection have been removed.\n" +
+		"WireGuard was left installed because " + why + ".\n" +
+		"It holds no connection of ours." + closeIt, true
 }
