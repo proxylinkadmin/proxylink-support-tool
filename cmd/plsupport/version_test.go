@@ -44,6 +44,23 @@ func TestEveryRequestSaysWhichBuildAsks(t *testing.T) {
 	}
 }
 
+type countingBase struct{ closed int }
+
+func (c *countingBase) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrUseLastResponse
+}
+func (c *countingBase) CloseIdleConnections() { c.closed++ }
+
+// The retry of the ready notice depends on this: a client only forwards the call to a
+// transport that has the method.
+func TestClosingIdleConnectionsReachesTheRealTransport(t *testing.T) {
+	base := &countingBase{}
+	(&http.Client{Transport: versionTransport{base}}).CloseIdleConnections()
+	if base.closed != 1 {
+		t.Errorf("the real transport was told %d times, want 1", base.closed)
+	}
+}
+
 func TestTheDownloadPageIsOursAndNothingElse(t *testing.T) {
 	const s = "https://app.proxylink.dev"
 	if got := downloadPage(s, "AB12CD"); got != s+"/support/AB12CD" {

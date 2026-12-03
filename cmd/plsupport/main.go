@@ -471,34 +471,30 @@ func onConnect() {
 }
 
 // tellOutdated is what the customer sees when the server will not work with this build.
-// UI thread. Nothing on the machine has been changed, and nothing is fetched here: the new
-// copy comes from the session's own page, in the customer's browser.
+// UI thread. Nothing on the machine has been changed, and nothing is fetched or started.
 //
-// THE BROWSER IS STARTED THROUGH explorer.exe, NOT BY US. This process runs as
-// Administrator, and a browser we started ourselves would run as Administrator too, with
-// the whole web inside it. explorer.exe hands the address to the shell that is already
-// running as the signed-in person, so the browser opens with their rights. The address is
-// built from the compiled-in server and a code checked letter by letter (downloadPage).
+// IT SAYS WHERE TO GO AND OPENS NOTHING. This process runs as Administrator, and a browser
+// started from here can end up running as Administrator too, with the whole web inside it:
+// the usual way round that (handing the address to explorer.exe) is not something Windows
+// promises, and on a PC where an administrator's password was typed for a standard user
+// there is no shell of that administrator to hand it to (review). The customer already has
+// the page open: it is where this file came from. The address is built from the compiled-in
+// server and a code checked letter by letter (downloadPage); Ctrl+C copies the box's text.
 func tellOutdated(code string) {
 	if st.isCleaning() {
 		return
 	}
-	page := downloadPage(st.server, code)
 	statusLabel.SetText("This copy of ProxyLink Support is out of date.")
 	detailLabel.SetText("Nothing has been changed on this computer. Download the current version from the page your technician sent you, then open that one.")
 	enableControls()
-	if page == "" {
-		walk.MsgBox(mw, "ProxyLink Support", "This copy of ProxyLink Support is out of date and cannot be used.\n\n"+
-			"Nothing has been changed on this computer.\n\nOpen the page your technician sent you and download the current version.",
-			walk.MsgBoxOK|walk.MsgBoxIconInformation)
-		return
+
+	where := "Go back to the page your technician sent you, download the current version there and open it."
+	if page := downloadPage(st.server, code); page != "" {
+		where = "Go back to the page your technician sent you:\n\n    " + strings.TrimPrefix(page, "https://") +
+			"\n\nDownload the current version there and open it. The code stays the same."
 	}
-	if walk.MsgBox(mw, "ProxyLink Support", "This copy of ProxyLink Support is out of date and cannot be used.\n\n"+
-		"Nothing has been changed on this computer.\n\nPress OK to open the download page in your browser, "+
-		"download the current version there and open it. The code stays the same.",
-		walk.MsgBoxOKCancel|walk.MsgBoxIconInformation) == win.IDOK {
-		go runHidden("explorer.exe", page)
-	}
+	walk.MsgBox(mw, "ProxyLink Support", "This copy of ProxyLink Support is out of date and cannot be used.\n\n"+
+		"Nothing has been changed on this computer.\n\n"+where, walk.MsgBoxOK|walk.MsgBoxIconInformation)
 }
 
 // confirmTechnician shows the customer who is asking and waits for a yes.
@@ -1742,6 +1738,9 @@ func apiRegister(server, code, pubKey string) (*registerResponse, error) {
 		return nil, fmt.Errorf("this code has already been used")
 	case 429:
 		return nil, fmt.Errorf("too many attempts, wait a moment")
+	case 426:
+		// Normally said at the first question already (apiWho); nothing has been installed yet here either.
+		return nil, fmt.Errorf("this copy of ProxyLink Support is out of date. Download the current version from the page your technician sent you")
 	}
 	if resp.StatusCode != 200 {
 		// The status only. The body is the server's text, and it used to be shown, up to

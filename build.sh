@@ -18,7 +18,9 @@ x86_64-w64-mingw32-windres "$DIR/cmd/plsupport/resource.rc" -O coff -o "$DIR/cmd
 # The build's number: sent to the server on every request and shown in the window
 # (cmd/plsupport/version.go). One whole number, raised by one for every build that is served.
 VERSION="$(tr -d '[:space:]' < "$DIR/VERSION")"
-case "$VERSION" in ''|*[!0-9]*) echo "VERSION must be one whole number, got '$VERSION'"; exit 1;; esac
+# ASCII digits only, at most five (what the server reads as a number): [!0-9] alone lets
+# other alphabets' digits through in some locales.
+if ! printf '%s' "$VERSION" | LC_ALL=C grep -Eqx '[0-9]{1,5}'; then echo "VERSION must be one whole number of at most five digits, got '$VERSION'"; exit 1; fi
 
 echo "[2/2] Building version $VERSION..."
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \

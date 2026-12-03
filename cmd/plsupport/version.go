@@ -8,9 +8,9 @@
 // customer's PC, and nobody, the server included, could tell. From v11 every request says
 // which build is asking, and the first answer says whether that build may go on.
 //
-// WHAT THIS DOES NOT DO: it downloads nothing and replaces nothing. An out-of-date copy
-// says so and points at the page the technician sent; the customer fetches the new file
-// with their own browser, where Windows checks its signature as for any download.
+// WHAT THIS DOES NOT DO: it downloads nothing, replaces nothing and starts nothing. An
+// out-of-date copy says so and names the page the technician sent; the customer fetches the
+// new file with their own browser, where Windows checks its signature as for any download.
 
 package main
 
@@ -56,14 +56,24 @@ func (t versionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(out)
 }
 
+// CloseIdleConnections passes the call on. http.Client only forwards it to a Transport
+// that has this method, so without it apiClient.CloseIdleConnections() did nothing, and the
+// retry of the ready notice went out again on the same dead connection (review).
+func (t versionTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
 var codeShape = regexp.MustCompile(`\A[A-Z0-9]{6,8}\z`)
 
 // downloadPage is where a newer copy is fetched: the session's own page, the one the
 // technician sent, on the server compiled into this build. Built here from a checked code;
 // never an address taken from an answer. "" when the code is not shaped like a code.
 func downloadPage(server, code string) string {
-	if _, ok := allowedServer(server); !ok || !codeShape.MatchString(code) {
+	host, ok := allowedServer(server)
+	if !ok || !codeShape.MatchString(code) {
 		return ""
 	}
-	return server + "/support/" + code
+	return host + "/support/" + code
 }
