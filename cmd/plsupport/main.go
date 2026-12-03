@@ -121,7 +121,8 @@ var uvncDirs = []string{
 // only way out for the customer is End Task, which is precisely the interrupted teardown
 // that leaves our password on their machine.
 var (
-	apiClient      = &http.Client{Timeout: 20 * time.Second}
+	// Every request to ProxyLink's server says which build is asking (version.go).
+	apiClient      = &http.Client{Timeout: 20 * time.Second, Transport: versionTransport{http.DefaultTransport}}
 	downloadClient = &http.Client{Timeout: 10 * time.Minute}
 )
 
@@ -263,7 +264,7 @@ func runGUI() {
 		Children: []dcl.Widget{
 			dcl.ImageView{Image: logoBmp, Mode: dcl.ImageViewModeZoom, MinSize: dcl.Size{Width: 56, Height: 56}, MaxSize: dcl.Size{Width: 56, Height: 56}},
 			dcl.Label{Text: "ProxyLink Support", Font: dcl.Font{Family: "Segoe UI", PointSize: 16, Bold: true}, TextColor: walk.RGB(240, 169, 59)},
-			dcl.Label{Text: "Secure one-time remote support", TextColor: walk.RGB(138, 151, 168)},
+			dcl.Label{Text: "Secure one-time remote support (version " + toolVersion + ")", TextColor: walk.RGB(138, 151, 168)},
 			dcl.VSpacer{Size: 8},
 			dcl.Label{Text: "Enter the code your technician gave you:", TextColor: walk.RGB(238, 242, 247)},
 			dcl.LineEdit{AssignTo: &codeEdit, MaxLength: 8, Text: preCode, Font: dcl.Font{Family: "Consolas", PointSize: 13},
@@ -436,6 +437,10 @@ func onConnect() {
 	setStatus("Checking who is asking to connect...", "")
 	go func() {
 		who, err := apiWho(st.server, code)
+		if err == errOutdated {
+			mw.Synchronize(func() { tellOutdated(code) })
+			return
+		}
 		if err != nil {
 			setFlowStatus("Could not check this code: "+err.Error(), "Nothing has been changed on this computer. Check the code with your technician and try again.")
 			mw.Synchronize(enableControls)
@@ -446,6 +451,10 @@ func onConnect() {
 			// server who is calling, and the dialog itself is answered at human speed.
 			if st.isCleaning() {
 				return
+			}
+			if updateState(who.Update) == updateAvailable {
+				// Said once, quietly, where it stays visible: this copy still works.
+				mw.SetTitle("ProxyLink Support (a newer version is available)")
 			}
 			if !confirmTechnician(who) {
 				setFlowStatus("Cancelled. Nothing was changed on this computer.", "If you did not expect this, tell your IT provider.")
@@ -459,6 +468,37 @@ func onConnect() {
 			go runFlow(st)
 		})
 	}()
+}
+
+// tellOutdated is what the customer sees when the server will not work with this build.
+// UI thread. Nothing on the machine has been changed, and nothing is fetched here: the new
+// copy comes from the session's own page, in the customer's browser.
+//
+// THE BROWSER IS STARTED THROUGH explorer.exe, NOT BY US. This process runs as
+// Administrator, and a browser we started ourselves would run as Administrator too, with
+// the whole web inside it. explorer.exe hands the address to the shell that is already
+// running as the signed-in person, so the browser opens with their rights. The address is
+// built from the compiled-in server and a code checked letter by letter (downloadPage).
+func tellOutdated(code string) {
+	if st.isCleaning() {
+		return
+	}
+	page := downloadPage(st.server, code)
+	statusLabel.SetText("This copy of ProxyLink Support is out of date.")
+	detailLabel.SetText("Nothing has been changed on this computer. Download the current version from the page your technician sent you, then open that one.")
+	enableControls()
+	if page == "" {
+		walk.MsgBox(mw, "ProxyLink Support", "This copy of ProxyLink Support is out of date and cannot be used.\n\n"+
+			"Nothing has been changed on this computer.\n\nOpen the page your technician sent you and download the current version.",
+			walk.MsgBoxOK|walk.MsgBoxIconInformation)
+		return
+	}
+	if walk.MsgBox(mw, "ProxyLink Support", "This copy of ProxyLink Support is out of date and cannot be used.\n\n"+
+		"Nothing has been changed on this computer.\n\nPress OK to open the download page in your browser, "+
+		"download the current version there and open it. The code stays the same.",
+		walk.MsgBoxOKCancel|walk.MsgBoxIconInformation) == win.IDOK {
+		go runHidden("explorer.exe", page)
+	}
 }
 
 // confirmTechnician shows the customer who is asking and waits for a yes.
@@ -1672,6 +1712,8 @@ func apiWho(server, code string) (*whoResponse, error) {
 		return nil, fmt.Errorf("code not found or expired")
 	case 429:
 		return nil, fmt.Errorf("too many attempts, wait a moment")
+	case 426:
+		return nil, errOutdated // the server will not work with a build this old
 	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("server error %d", resp.StatusCode)
@@ -1679,6 +1721,9 @@ func apiWho(server, code string) (*whoResponse, error) {
 	var w whoResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&w); err != nil {
 		return nil, fmt.Errorf("invalid server response")
+	}
+	if updateState(w.Update) == updateRequired {
+		return nil, errOutdated
 	}
 	return &w, nil
 }

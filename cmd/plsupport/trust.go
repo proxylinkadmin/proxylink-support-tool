@@ -108,6 +108,8 @@ type registerResponse struct {
 type whoResponse struct {
 	Technician string `json:"technician"`
 	Company    string `json:"company"`
+	// What the server says about this build: see version.go. Read only through updateState.
+	Update string `json:"update"`
 }
 
 // errUnexpected is the only thing the customer is told. Which field was wrong is of no use
@@ -268,6 +270,7 @@ func cleanWho(w *whoResponse) *whoResponse {
 	out := &whoResponse{
 		Technician: cleanWhoField(w.Technician),
 		Company:    cleanWhoField(w.Company),
+		Update:     updateState(w.Update),
 	}
 	if out.Technician == "" {
 		out.Technician = "your IT provider"
